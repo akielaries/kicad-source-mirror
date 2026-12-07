@@ -2068,8 +2068,21 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
 
             recordPendingStackViaPos();
 
+            bool multi = m_router->Mode() == PNS::PNS_MODE_ROUTE_MULTI;
+
+            if( multi )
+            {
+                m_router->SetFailureReason( wxEmptyString );
+            }
+
             if( m_router->FixRoute( m_endSnapPoint, m_endItem, false, forceCommit ) )
                 break;
+
+            // a refused click otherwise looks like the click got lost
+            if( multi && !m_router->FailureReason().IsEmpty() )
+            {
+                frame()->ShowInfoBarWarning( m_router->FailureReason(), true );
+            }
 
             if( !m_router->IsPlacingVia() )
                 m_stackDropAwaitingVia = false;

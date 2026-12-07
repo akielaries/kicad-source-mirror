@@ -120,6 +120,8 @@ private:
         int        rank = 0;              ///< position across the bundle, leader is 0
         int        offset = 0;            ///< signed lateral distance from the leader
         LINE       line;                  ///< current shape of the lane (not owned by any node)
+        SEGMENT*   trimSeg = nullptr;     ///< end of the previous stage to pull back, if any
+        VECTOR2I   trimEnd;               ///< new end point of \a trimSeg
     };
 
     /// State needed to go back to the beginning of a fixed stage
@@ -131,6 +133,7 @@ private:
         VECTOR2I              currentStart;
         bool                  startDiagonal = false;
         bool                  ranksFrozen = false;
+        VECTOR2I              prevDir;
     };
 
     /// Build the list of lanes from the start items, the leader being the lane of \a aStartItem.
@@ -155,7 +158,33 @@ private:
     void initPlacement( NODE* aParent );
 
     /// Compute the shapes of all lanes for the cursor position \a aP.
-    bool routeLanes( const VECTOR2I& aP );
+    bool routeLanes( const VECTOR2I& aP, ITEM* aEndItem );
+
+    /// Find the closest joint of \a aNet within \a aRadius of \a aNear, for a lane to end on.
+    bool findLaneTarget( NET_HANDLE aNet, const VECTOR2I& aNear, int aRadius, VECTOR2I& aTarget );
+
+    /// Bend the end of a lane shape onto \a aTarget, keeping the last direction if possible.
+    void endLaneAt( std::vector<VECTOR2I>& aPts, const VECTOR2I& aTarget );
+
+    /// Check the lanes against the node that gets committed and against each other.
+    bool lanesCollide();
+
+    /// Lane shapes for the first stage: the lanes fan into their slots on a gather line, then
+    /// run parallel to the leader.  Returns false if the cursor is not past the gather line.
+    bool fanInShapes( const SHAPE_LINE_CHAIN& aLeadPath, const VECTOR2I& aTarget,
+                      DIRECTION_45::CORNER_MODE aMode, std::vector<std::vector<VECTOR2I>>& aShapes );
+
+    /// Lane shapes for the following stages: mitered offsets of the leader, the previous stage
+    /// of the inner lanes being pulled back to keep the corner uniform.
+    bool continuedShapes( const SHAPE_LINE_CHAIN& aLeadPath,
+                          std::vector<std::vector<VECTOR2I>>& aShapes );
+
+    /// Fallback lane shapes: a plain two segment path from each lane start.
+    void simpleShapes( const SHAPE_LINE_CHAIN& aLeadPath, DIRECTION_45::CORNER_MODE aMode,
+                       std::vector<std::vector<VECTOR2I>>& aShapes );
+
+    /// Pull back the previous stages of the lanes as decided by continuedShapes().
+    void applyTrims( NODE* aNode );
 
     /// Walk a lane around the obstacles of \a aNode. Returns false if it got stuck.
     bool walkLane( NODE* aNode, LINE& aLine );
@@ -180,8 +209,10 @@ private:
     VECTOR2I          m_currentEnd;
 
     bool              m_startDiagonal;
+    VECTOR2I          m_prevDir;        ///< direction the leader ended the last fixed stage with
     bool              m_orthoMode;
     bool              m_ranksFrozen;    ///< lanes are lined up after the first fix
+    int               m_naturalPitch;   ///< spacing of an evenly spaced bus the bundle starts from
     bool              m_fitOk;
     bool              m_idle;
 };

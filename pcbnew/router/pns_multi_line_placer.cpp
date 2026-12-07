@@ -68,6 +68,7 @@ MULTI_LINE_PLACER::MULTI_LINE_PLACER( ROUTER* aRouter ) :
     m_startDiagonal = false;
     m_orthoMode = false;
     m_ranksFrozen = false;
+    m_naturalPitch = 0;
     m_fitOk = false;
     m_idle = true;
 }
@@ -155,6 +156,23 @@ bool MULTI_LINE_PLACER::buildLanes( const VECTOR2I& aP, ITEM* aStartItem )
     leaderLane.net = aStartItem->Net();
     leaderLane.startItem = aStartItem;
     leaderLane.start = aP;
+
+    // start the leader on the item itself, not wherever the click was snapped to, so that its
+    // slot in the bundle lines up with the item
+    if( aStartItem->OfKind( ITEM::SOLID_T | ITEM::VIA_T ) )
+    {
+        leaderLane.start = laneStartPoint( aStartItem, aP );
+    }
+    else if( aStartItem->OfKind( ITEM::SEGMENT_T | ITEM::ARC_T ) )
+    {
+        VECTOR2I end = laneStartPoint( aStartItem, aP );
+        int      halfWidth = static_cast<LINKED_ITEM*>( aStartItem )->Width() / 2;
+
+        if( ( end - aP ).EuclideanNorm() <= halfWidth )
+        {
+            leaderLane.start = end;
+        }
+    }
     m_lanes.push_back( leaderLane );
 
     for( ITEM* item : m_startItems.CItems() )
@@ -260,6 +278,42 @@ void MULTI_LINE_PLACER::assignRanks( const VECTOR2I& aDir )
         m_lanes[keys[i].idx].rank = i - leaderPos;
     }
 
+    // continuing an evenly spaced bus of tracks keeps its spacing when no gap is set, rather
+    // than squeezing the tracks together with a jog
+    m_naturalPitch = 0;
+
+    bool allTracks = std::all_of( m_lanes.begin(), m_lanes.end(),
+                                  []( const LANE& aLane )
+                                  {
+                                      return aLane.startItem
+                                             && aLane.startItem->OfKind( ITEM::SEGMENT_T | ITEM::ARC_T );
+                                  } );
+
+    if( allTracks && keys.size() > 1 && Settings().GetMultiTrackGap() == 0 )
+    {
+        double minGap = std::numeric_limits<double>::max();
+        double maxGap = 0.0;
+        bool   wideEnough = true;
+
+        for( size_t i = 1; i < keys.size(); i++ )
+        {
+            double gap = keys[i].lat - keys[i - 1].lat;
+
+            minGap = std::min( minGap, gap );
+            maxGap = std::max( maxGap, gap );
+
+            if( gap < lanePitch( m_lanes[keys[i - 1].idx].net, m_lanes[keys[i].idx].net ) )
+            {
+                wideEnough = false;
+            }
+        }
+
+        if( wideEnough && maxGap <= minGap * 1.1 )
+        {
+            m_naturalPitch = KiROUND( minGap );
+        }
+    }
+
     updateOffsets();
 }
 
@@ -288,7 +342,7 @@ void MULTI_LINE_PLACER::updateOffsets()
         const LANE& prev = m_lanes[byRank[i - 1]];
         LANE&       cur = m_lanes[byRank[i]];
 
-        cur.offset = prev.offset + lanePitch( prev.net, cur.net );
+        cur.offset = prev.offset + std::max( m_naturalPitch, lanePitch( prev.net, cur.net ) );
     }
 
     for( int i = leaderPos - 1; i >= 0; i-- )
@@ -296,7 +350,7 @@ void MULTI_LINE_PLACER::updateOffsets()
         const LANE& prev = m_lanes[byRank[i + 1]];
         LANE&       cur = m_lanes[byRank[i]];
 
-        cur.offset = prev.offset - lanePitch( prev.net, cur.net );
+        cur.offset = prev.offset - std::max( m_naturalPitch, lanePitch( prev.net, cur.net ) );
     }
 }
 
@@ -340,6 +394,8 @@ bool MULTI_LINE_PLACER::Start( const VECTOR2I& aP, ITEM* aStartItem )
     m_startDiagonal = false;
     m_ranksFrozen = false;
     m_fitOk = false;
+    m_prevDir = VECTOR2I( 0, 0 );
+    m_naturalPitch = 0;
     m_stages.clear();
 
     NODE* world = Router()->GetWorld();
@@ -419,7 +475,461 @@ bool MULTI_LINE_PLACER::walkLane( NODE* aNode, LINE& aLine )
 }
 
 
-bool MULTI_LINE_PLACER::routeLanes( const VECTOR2I& aP )
+/**
+ * Return the octilinear unit step (components in -1..1) of a direction.
+ */
+static VECTOR2I octStep( const VECTOR2I& aDir )
+{
+    return VECTOR2I( ( aDir.x > 0 ) - ( aDir.x < 0 ), ( aDir.y > 0 ) - ( aDir.y < 0 ) );
+}
+
+
+/**
+ * Integer division rounding towards positive infinity, for a positive divisor.
+ */
+static int64_t ceilDiv( int64_t aNum, int64_t aDen )
+{
+    return aNum >= 0 ? ( aNum + aDen - 1 ) / aDen : -( ( -aNum ) / aDen );
+}
+
+
+/**
+ * Offset a polyline sideways by \a aOffset along its left normal, mitering the corners so
+ * that the result stays parallel to every segment.  The polyline must not contain zero length
+ * segments.
+ */
+static std::vector<VECTOR2I> offsetPath( const std::vector<VECTOR2I>& aPts, int aOffset )
+{
+    std::vector<VECTOR2I> out;
+    int                   count = static_cast<int>( aPts.size() );
+
+    for( int i = 0; i < count; i++ )
+    {
+        VECTOR2D nPrev = ( i > 0 ) ? leftNormal( aPts[i] - aPts[i - 1] ) : VECTOR2D( 0, 0 );
+        VECTOR2D nNext = ( i < count - 1 ) ? leftNormal( aPts[i + 1] - aPts[i] ) : VECTOR2D( 0, 0 );
+        VECTOR2D m;
+
+        if( i == 0 )
+        {
+            m = nNext;
+        }
+        else if( i == count - 1 )
+        {
+            m = nPrev;
+        }
+        else
+        {
+            double denom = 1.0 + nPrev.Dot( nNext );
+
+            // a full reversal has no miter, fall back to the incoming normal
+            m = ( denom < 1e-9 ) ? nPrev : ( nPrev + nNext ) / denom;
+        }
+
+        out.push_back( aPts[i] + VECTOR2I( KiROUND( m.x * aOffset ), KiROUND( m.y * aOffset ) ) );
+    }
+
+    return out;
+}
+
+
+/**
+ * Return the points of a line chain without repeated points.
+ */
+static std::vector<VECTOR2I> chainPoints( const SHAPE_LINE_CHAIN& aChain )
+{
+    std::vector<VECTOR2I> pts;
+
+    for( int i = 0; i < aChain.PointCount(); i++ )
+    {
+        if( pts.empty() || pts.back() != aChain.CPoint( i ) )
+        {
+            pts.push_back( aChain.CPoint( i ) );
+        }
+    }
+
+    return pts;
+}
+
+
+void MULTI_LINE_PLACER::simpleShapes( const SHAPE_LINE_CHAIN& aLeadPath,
+                                      DIRECTION_45::CORNER_MODE aMode,
+                                      std::vector<std::vector<VECTOR2I>>& aShapes )
+{
+    std::vector<VECTOR2I> leadPts = chainPoints( aLeadPath );
+    DIRECTION_45          dir;
+
+    aShapes.assign( m_lanes.size(), {} );
+
+    if( leadPts.size() < 2 )
+    {
+        return;
+    }
+
+    VECTOR2D nEnd = leftNormal( leadPts.back() - leadPts[leadPts.size() - 2] );
+
+    for( int i = 0; i < LaneCount(); i++ )
+    {
+        const LANE& lane = m_lanes[i];
+
+        if( i == m_leaderIdx )
+        {
+            aShapes[i] = leadPts;
+            continue;
+        }
+
+        VECTOR2I laneTarget = leadPts.back()
+                              + VECTOR2I( KiROUND( nEnd.x * lane.offset ), KiROUND( nEnd.y * lane.offset ) );
+
+        if( laneTarget != lane.start )
+        {
+            aShapes[i] = chainPoints( dir.BuildInitialTrace( lane.start, laneTarget, m_startDiagonal, aMode ) );
+        }
+    }
+}
+
+
+bool MULTI_LINE_PLACER::fanInShapes( const SHAPE_LINE_CHAIN& aLeadPath, const VECTOR2I& aTarget,
+                                     DIRECTION_45::CORNER_MODE aMode,
+                                     std::vector<std::vector<VECTOR2I>>& aShapes )
+{
+    const LANE&           lead = leader();
+    std::vector<VECTOR2I> rough = chainPoints( aLeadPath );
+
+    if( rough.size() < 2 )
+    {
+        return false;
+    }
+
+    // everything is measured along the first leader segment (forward) and across it (lateral),
+    // in steps of the octilinear unit vectors so that all the points stay on 45 degree lines
+    const VECTOR2I fwd = octStep( rough[1] - rough[0] );
+    const VECTOR2I lat( -fwd.y, fwd.x );
+    const int64_t  stepSq = fwd.SquaredEuclideanNorm();
+    const double   stepLen = std::sqrt( static_cast<double>( stepSq ) );
+
+    auto forwardOf =
+            [&]( const VECTOR2I& aPt ) -> int64_t
+            {
+                return VECTOR2L( aPt - lead.start ).Dot( VECTOR2L( fwd ) );
+            };
+
+    int64_t frontFwd = 0;
+    int     maxOffset = 0;
+
+    for( const LANE& lane : m_lanes )
+    {
+        frontFwd = std::max( frontFwd, forwardOf( lane.start ) );
+        maxOffset = std::max( maxOffset, std::abs( lane.offset ) );
+    }
+
+    // all the lanes jog to their slot right after the start point furthest ahead.  the lanes are
+    // ranked by their lateral position and every jog starts at the same forward position, so no
+    // two jogs can cross
+    std::vector<VECTOR2I> jogStart( m_lanes.size() );
+    std::vector<VECTOR2I> jogEnd( m_lanes.size() );
+    int64_t               gatherFwd = frontFwd;
+
+    for( int i = 0; i < LaneCount(); i++ )
+    {
+        const LANE& lane = m_lanes[i];
+        int64_t     latNow = VECTOR2L( lane.start - lead.start ).Dot( VECTOR2L( lat ) );
+        double      latWanted = lane.offset * stepLen;
+        int64_t     jog = KiROUND( ( latWanted - latNow ) / stepSq );
+        int64_t     run = std::max<int64_t>( 0, ceilDiv( frontFwd - forwardOf( lane.start ), stepSq ) );
+
+        jogStart[i] = lane.start + fwd * run;
+        jogEnd[i] = jogStart[i] + fwd * std::abs( jog ) + lat * jog;
+        gatherFwd = std::max( gatherFwd, forwardOf( jogEnd[i] ) );
+    }
+
+    // leave room for the inner lanes of the first corner after the gather line
+    gatherFwd += stepSq * static_cast<int64_t>( std::ceil( maxOffset / stepLen ) );
+
+    VECTOR2I gather = lead.start + fwd * ceilDiv( gatherFwd, stepSq );
+
+    // until the cursor goes past the gather line the bundle cannot be formed
+    if( forwardOf( aTarget ) <= forwardOf( gather ) )
+    {
+        return false;
+    }
+
+    DIRECTION_45          dir;
+    std::vector<VECTOR2I> leadPts = { lead.start };
+
+    for( const VECTOR2I& pt : chainPoints( dir.BuildInitialTrace( gather, aTarget, m_startDiagonal, aMode ) ) )
+    {
+        if( leadPts.back() != pt )
+        {
+            leadPts.push_back( pt );
+        }
+    }
+
+    if( leadPts.size() < 2 )
+    {
+        return false;
+    }
+
+    aShapes.assign( m_lanes.size(), {} );
+
+    for( int i = 0; i < LaneCount(); i++ )
+    {
+        const LANE& lane = m_lanes[i];
+
+        if( i == m_leaderIdx )
+        {
+            aShapes[i] = leadPts;
+            continue;
+        }
+
+        std::vector<VECTOR2I> offs = offsetPath( leadPts, lane.offset );
+        std::vector<VECTOR2I> pts = { lane.start, jogStart[i], jogEnd[i] };
+
+        // the gather corner, moved onto the lane's own forward line so the run stays straight
+        int64_t along = VECTOR2L( offs[1] - jogEnd[i] ).Dot( VECTOR2L( fwd ) );
+        int64_t steps = std::max<int64_t>( 0, KiROUND( static_cast<double>( along ) / stepSq ) );
+
+        pts.push_back( jogEnd[i] + fwd * steps );
+        pts.insert( pts.end(), offs.begin() + 2, offs.end() );
+
+        aShapes[i] = pts;
+    }
+
+    return true;
+}
+
+
+bool MULTI_LINE_PLACER::continuedShapes( const SHAPE_LINE_CHAIN& aLeadPath,
+                                         std::vector<std::vector<VECTOR2I>>& aShapes )
+{
+    const LANE&           lead = leader();
+    std::vector<VECTOR2I> leadPts = chainPoints( aLeadPath );
+
+    if( leadPts.size() < 2 || m_prevDir == VECTOR2I( 0, 0 ) )
+    {
+        return false;
+    }
+
+    // a virtual point behind the start turns the stage junction into a regular corner
+    const VECTOR2I prevStep = octStep( m_prevDir );
+    const int64_t  prevSq = prevStep.SquaredEuclideanNorm();
+
+    std::vector<VECTOR2I> spine = { lead.start - prevStep * 1000 };
+    spine.insert( spine.end(), leadPts.begin(), leadPts.end() );
+
+    DIRECTION_45 dir;
+
+    aShapes.assign( m_lanes.size(), {} );
+
+    for( int i = 0; i < LaneCount(); i++ )
+    {
+        LANE& lane = m_lanes[i];
+
+        if( i == m_leaderIdx )
+        {
+            aShapes[i] = leadPts;
+            continue;
+        }
+
+        std::vector<VECTOR2I> offs = offsetPath( spine, lane.offset );
+
+        // where the lane should turn, on the line of its previous stage
+        int64_t  along = VECTOR2L( offs[1] - lane.start ).Dot( VECTOR2L( prevStep ) );
+        int64_t  steps = KiROUND( static_cast<double>( along ) / prevSq );
+        VECTOR2I corner = lane.start + prevStep * steps;
+
+        std::vector<VECTOR2I> pts;
+
+        if( steps >= 0 )
+        {
+            // outer side of the corner, the previous stage gets extended
+            pts = { lane.start, corner };
+        }
+        else
+        {
+            // inner side of the corner, pull back the end of the previous stage
+            const JOINT* jt = m_world->FindJoint( lane.start, m_currentLayer, lane.net );
+            SEGMENT*     trim = nullptr;
+
+            for( ITEM* item : jt ? jt->LinkList() : std::vector<ITEM*>() )
+            {
+                if( !item->OfKind( ITEM::SEGMENT_T ) )
+                {
+                    continue;
+                }
+
+                SEGMENT* seg = static_cast<SEGMENT*>( item );
+                VECTOR2I other = ( seg->Seg().A == lane.start ) ? seg->Seg().B : seg->Seg().A;
+                VECTOR2I back = lane.start - other;
+
+                if( octStep( back ) == prevStep && VECTOR2L( back ).Dot( VECTOR2L( prevStep ) ) > -along )
+                {
+                    trim = seg;
+                    break;
+                }
+            }
+
+            if( trim )
+            {
+                lane.trimSeg = trim;
+                lane.trimEnd = corner;
+                pts = { corner };
+            }
+            else
+            {
+                // the previous segment is too short, join with a plain corner instead
+                std::vector<VECTOR2I> join =
+                        chainPoints( dir.BuildInitialTrace( lane.start, offs[2], m_startDiagonal ) );
+
+                if( join.size() >= 2 )
+                {
+                    join.pop_back();
+                }
+                else
+                {
+                    join = { lane.start };
+                }
+
+                pts = join;
+            }
+        }
+
+        pts.insert( pts.end(), offs.begin() + 2, offs.end() );
+        aShapes[i] = pts;
+    }
+
+    return true;
+}
+
+
+void MULTI_LINE_PLACER::applyTrims( NODE* aNode )
+{
+    for( const LANE& lane : m_lanes )
+    {
+        if( !lane.trimSeg )
+        {
+            continue;
+        }
+
+        const SEG& seg = lane.trimSeg->Seg();
+        VECTOR2I   other = ( seg.A == lane.start ) ? seg.B : seg.A;
+
+        std::unique_ptr<SEGMENT> shortened( lane.trimSeg->Clone() );
+        shortened->SetEnds( other, lane.trimEnd );
+
+        aNode->Remove( lane.trimSeg );
+        aNode->Add( std::move( shortened ), true );
+    }
+}
+
+
+bool MULTI_LINE_PLACER::findLaneTarget( NET_HANDLE aNet, const VECTOR2I& aNear, int aRadius,
+                                        VECTOR2I& aTarget )
+{
+    BOX2I box( aNear - VECTOR2I( aRadius, aRadius ), VECTOR2I( 2 * aRadius, 2 * aRadius ) );
+
+    std::vector<JOINT*> joints;
+    m_world->QueryJoints( box, joints, PNS_LAYER_RANGE( m_currentLayer ),
+                          ITEM::SEGMENT_T | ITEM::ARC_T | ITEM::SOLID_T | ITEM::VIA_T );
+
+    double bestDist = std::numeric_limits<double>::max();
+    bool   found = false;
+
+    for( const JOINT* jt : joints )
+    {
+        if( jt->Net() != aNet )
+        {
+            continue;
+        }
+
+        double dist = ( jt->Pos() - aNear ).EuclideanNorm();
+
+        if( dist <= aRadius && dist < bestDist )
+        {
+            bestDist = dist;
+            aTarget = jt->Pos();
+            found = true;
+        }
+    }
+
+    return found;
+}
+
+
+void MULTI_LINE_PLACER::endLaneAt( std::vector<VECTOR2I>& aPts, const VECTOR2I& aTarget )
+{
+    VECTOR2I lastStep = octStep( aPts.back() - aPts[aPts.size() - 2] );
+
+    aPts.pop_back();
+
+    VECTOR2I     from = aPts.back();
+    DIRECTION_45 dir;
+
+    if( from == aTarget )
+    {
+        return;
+    }
+
+    // prefer the posture that arrives in the direction the bundle was going
+    std::vector<VECTOR2I> best;
+
+    for( bool diagonal : { m_startDiagonal, !m_startDiagonal } )
+    {
+        std::vector<VECTOR2I> tail = chainPoints( dir.BuildInitialTrace( from, aTarget, diagonal ) );
+
+        if( best.empty() )
+        {
+            best = tail;
+        }
+
+        if( tail.size() >= 2 && octStep( tail.back() - tail[tail.size() - 2] ) == lastStep )
+        {
+            best = tail;
+            break;
+        }
+    }
+
+    aPts.insert( aPts.end(), best.begin() + 1, best.end() );
+}
+
+
+bool MULTI_LINE_PLACER::lanesCollide()
+{
+    // the same query the router uses to highlight violations, on the node that gets committed
+    NODE* check = m_lastNode->Branch();
+    bool  collides = false;
+
+    for( const LANE& lane : m_lanes )
+    {
+        if( lane.line.SegmentCount() > 0 )
+        {
+            LINE copy( lane.line );
+            check->Add( copy, true );
+        }
+    }
+
+    for( LANE& lane : m_lanes )
+    {
+        NODE::OBSTACLES obstacles;
+
+        if( lane.line.SegmentCount() > 0 && check->QueryColliding( &lane.line, obstacles ) > 0 )
+        {
+            collides = true;
+            break;
+        }
+    }
+
+    delete check;
+
+    for( LANE& lane : m_lanes )
+    {
+        lane.line.ClearLinks();
+    }
+
+    return collides;
+}
+
+
+bool MULTI_LINE_PLACER::routeLanes( const VECTOR2I& aP, ITEM* aEndItem )
 {
     LANE&    lead = leader();
     VECTOR2I target = aP;
@@ -451,23 +961,16 @@ bool MULTI_LINE_PLACER::routeLanes( const VECTOR2I& aP )
     leadPath.Simplify();
 
     VECTOR2I firstDir;
-    VECTOR2I lastDir;
 
     for( int i = 0; i < leadPath.SegmentCount(); i++ )
     {
-        const SEG& s = leadPath.CSegment( i );
+        const SEG& seg = leadPath.CSegment( i );
 
-        if( s.A == s.B )
+        if( seg.A != seg.B )
         {
-            continue;
+            firstDir = seg.B - seg.A;
+            break;
         }
-
-        if( firstDir == VECTOR2I( 0, 0 ) )
-        {
-            firstDir = s.B - s.A;
-        }
-
-        lastDir = s.B - s.A;
     }
 
     if( !m_ranksFrozen && firstDir != VECTOR2I( 0, 0 ) )
@@ -475,40 +978,77 @@ bool MULTI_LINE_PLACER::routeLanes( const VECTOR2I& aP )
         assignRanks( firstDir );
     }
 
-    VECTOR2D nEnd = leftNormal( lastDir );
-
     for( LANE& lane : m_lanes )
     {
-        VECTOR2I laneTarget = target;
+        lane.line = LINE();
+        lane.line.SetNet( lane.net );
+        lane.line.SetLayer( m_currentLayer );
+        lane.line.SetWidth( m_sizes.TrackWidth() );
+        lane.trimSeg = nullptr;
+    }
 
-        if( lastDir == VECTOR2I( 0, 0 ) )
-        {
-            laneTarget = lane.start;
-        }
-        else if( lane.offset != 0 )
-        {
-            laneTarget += VECTOR2I( KiROUND( nEnd.x * lane.offset ), KiROUND( nEnd.y * lane.offset ) );
-        }
+    // a bundle that does not move stays empty rather than a set of zero length tracks
+    if( firstDir != VECTOR2I( 0, 0 ) )
+    {
+        std::vector<std::vector<VECTOR2I>> shapes;
 
-        LINE l;
-        l.SetNet( lane.net );
-        l.SetLayer( m_currentLayer );
-        l.SetWidth( m_sizes.TrackWidth() );
+        bool ok = m_ranksFrozen ? continuedShapes( leadPath, shapes )
+                                : fanInShapes( leadPath, target, mode, shapes );
 
-        // a lane that does not move stays empty rather than a zero length track
-        if( laneTarget != lane.start )
+        if( !ok )
         {
-            SHAPE_LINE_CHAIN path = dir.BuildInitialTrace( lane.start, laneTarget, m_startDiagonal, mode );
-            path.Simplify();
-            l.SetShape( path );
+            simpleShapes( leadPath, mode, shapes );
         }
 
-        lane.line = l;
+        // ending on the leader's net: the followers end on their own nets close by, which takes
+        // care of destination buses with uneven ends
+        if( aEndItem && aEndItem->Net() == lead.net )
+        {
+            for( int i = 0; i < LaneCount(); i++ )
+            {
+                if( i == m_leaderIdx || shapes[i].size() < 2 )
+                {
+                    continue;
+                }
+
+                VECTOR2I laneTarget;
+                int      radius = 2 * lanePitch( lead.net, m_lanes[i].net );
+
+                if( findLaneTarget( m_lanes[i].net, shapes[i].back(), radius, laneTarget ) )
+                {
+                    endLaneAt( shapes[i], laneTarget );
+                }
+            }
+        }
+
+        for( int i = 0; i < LaneCount(); i++ )
+        {
+            SHAPE_LINE_CHAIN chain;
+
+            for( const VECTOR2I& pt : shapes[i] )
+            {
+                if( chain.PointCount() == 0 || chain.CLastPoint() != pt )
+                {
+                    chain.Append( pt );
+                }
+            }
+
+            // the offsets are rounded to whole nanometers, which can leave a corner a nanometer
+            // off a straight run.  merge those so a run stays a single segment
+            chain.Simplify( 2 );
+
+            if( chain.SegmentCount() > 0 )
+            {
+                m_lanes[i].line.SetShape( chain );
+            }
+        }
     }
 
     // route the lanes from the leader outwards, each one sees the previous ones as obstacles
     NODE* scratch = m_world->Branch();
     bool  walk = Settings().Mode() != RM_MarkObstacles;
+
+    applyTrims( scratch );
 
     for( int idx : walkOrder() )
     {
@@ -535,6 +1075,15 @@ bool MULTI_LINE_PLACER::routeLanes( const VECTOR2I& aP )
     }
 
     m_fitOk = lead.line.SegmentCount() > 0;
+
+    // a trimmed lane must continue from where its previous stage now ends
+    for( const LANE& lane : m_lanes )
+    {
+        if( lane.trimSeg && lane.line.PointCount() == 0 )
+        {
+            m_fitOk = false;
+        }
+    }
 
     for( LANE& lane : m_lanes )
     {
@@ -569,9 +1118,10 @@ bool MULTI_LINE_PLACER::Move( const VECTOR2I& aP, ITEM* aEndItem )
     delete m_lastNode;
     m_lastNode = nullptr;
 
-    bool ok = routeLanes( aP );
+    bool ok = routeLanes( aP, aEndItem );
 
     m_lastNode = m_world->Branch();
+    applyTrims( m_lastNode );
 
     updateLeadingRatLines();
 
@@ -586,8 +1136,11 @@ bool MULTI_LINE_PLACER::FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForc
         return false;
     }
 
-    if( !m_fitOk && !Settings().AllowDRCViolations() )
+    if( ( !m_fitOk || lanesCollide() ) && !Settings().AllowDRCViolations() )
     {
+        Router()->SetFailureReason( _( "Some of the tracks collide with an obstacle or with each "
+                                       "other. Move the cursor, reduce the width or gap, or allow "
+                                       "DRC violations in the router settings." ) );
         return false;
     }
 
@@ -616,6 +1169,7 @@ bool MULTI_LINE_PLACER::FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForc
     stage.currentStart = m_currentStart;
     stage.startDiagonal = m_startDiagonal;
     stage.ranksFrozen = m_ranksFrozen;
+    stage.prevDir = m_prevDir;
 
     for( const LANE& lane : m_lanes )
     {
@@ -624,6 +1178,7 @@ bool MULTI_LINE_PLACER::FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForc
     }
 
     m_startDiagonal = DIRECTION_45( lead.line.CSegment( -1 ) ).IsDiagonal();
+    m_prevDir = lead.line.CSegment( -1 ).B - lead.line.CSegment( -1 ).A;
 
     for( LANE& lane : m_lanes )
     {
@@ -634,6 +1189,13 @@ bool MULTI_LINE_PLACER::FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForc
 
         LINE copy( lane.line );
         m_lastNode->Add( copy );
+
+        // merge with the collinear end of the previous stage, as the single track placer does,
+        // so that a run clicked halfway along stays one segment
+        if( copy.LinkCount() > 0 )
+        {
+            simplifyNewLine( m_lastNode, copy.GetLink( copy.LinkCount() - 1 ) );
+        }
     }
 
     for( LANE& lane : m_lanes )
@@ -690,6 +1252,7 @@ std::optional<VECTOR2I> MULTI_LINE_PLACER::UnfixRoute()
     m_currentEnd = stage.currentStart;
     m_startDiagonal = stage.startDiagonal;
     m_ranksFrozen = stage.ranksFrozen;
+    m_prevDir = stage.prevDir;
 
     for( size_t i = 0; i < m_lanes.size(); i++ )
     {
