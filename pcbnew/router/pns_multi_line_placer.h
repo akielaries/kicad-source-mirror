@@ -161,10 +161,38 @@ private:
     bool routeLanes( const VECTOR2I& aP, ITEM* aEndItem );
 
     /// Find the closest joint of \a aNet within \a aRadius of \a aNear, for a lane to end on.
-    bool findLaneTarget( NET_HANDLE aNet, const VECTOR2I& aNear, int aRadius, VECTOR2I& aTarget );
+    bool findLaneTarget( NET_HANDLE aNet, const VECTOR2I& aNear, int aRadius, VECTOR2I& aTarget,
+                         VECTOR2I& aArrival );
 
-    /// Bend the end of a lane shape onto \a aTarget, keeping the last direction if possible.
-    void endLaneAt( std::vector<VECTOR2I>& aPts, const VECTOR2I& aTarget );
+    /// Bend the end of a lane shape onto \a aTarget, arriving with \a aArrival if possible, in
+    /// the last direction of the shape otherwise.
+    void endLaneAt( std::vector<VECTOR2I>& aPts, const VECTOR2I& aTarget, const VECTOR2I& aArrival );
+
+    /// Plan the transition zone used to join a destination bus whose tracks end where the
+    /// leader arrives along \a aArrival.  Returns false if the destination does not fit.
+    bool prepareEndAdjust( const VECTOR2I& aTarget, const VECTOR2I& aArrival,
+                           const std::vector<VECTOR2I>& aTargets );
+
+    /// Find the track end each follower should join, in the same order as the bundle.
+    bool findEndTargets( const VECTOR2I& aTarget, const VECTOR2I& aArrival,
+                         std::vector<VECTOR2I>& aTargets );
+
+    /// Move the last corner of each follower onto the line of its destination track, or the end
+    /// of its previous stage when the current stage is a straight run.  Changes nothing and
+    /// returns false if that does not work for every follower.
+    bool fitToTargets( std::vector<std::vector<VECTOR2I>>& aShapes,
+                       const std::vector<VECTOR2I>& aTargets, const VECTOR2I& aArrival );
+
+    /// Compute the lane shapes for the leader path, resetting the trims.
+    bool buildShapes( const SHAPE_LINE_CHAIN& aLeadPath, const VECTOR2I& aTarget,
+                      DIRECTION_45::CORNER_MODE aMode, std::vector<std::vector<VECTOR2I>>& aShapes );
+
+    /// Segment of the previous stage of \a aLane that can be pulled back by \a aPullBack.
+    SEGMENT* findTrimSegment( const LANE& aLane, const VECTOR2I& aPrevStep, int64_t aPullBack );
+
+    /// Leader points from \a aFrom to the end, through the transition zone if there is one.
+    std::vector<VECTOR2I> leaderTail( const VECTOR2I& aFrom, const VECTOR2I& aTarget,
+                                      DIRECTION_45::CORNER_MODE aMode );
 
     /// Check the lanes against the node that gets committed and against each other.
     bool lanesCollide();
@@ -209,6 +237,12 @@ private:
     VECTOR2I          m_currentEnd;
 
     bool              m_startDiagonal;
+    bool              m_posture;        ///< posture used for the current shapes
+
+    bool              m_endAdjust;      ///< joining a destination bus through a transition zone
+    VECTOR2I          m_endGather;      ///< leader point where the transition zone starts
+    VECTOR2I          m_endArrival;     ///< direction of the destination tracks
+    std::vector<std::vector<VECTOR2I>> m_endTails; ///< per lane points from the zone to its track
     VECTOR2I          m_prevDir;        ///< direction the leader ended the last fixed stage with
     bool              m_orthoMode;
     bool              m_ranksFrozen;    ///< lanes are lined up after the first fix

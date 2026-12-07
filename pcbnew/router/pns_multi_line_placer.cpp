@@ -23,6 +23,7 @@
 #include <limits>
 
 #include <math/util.h>
+#include <wx/log.h>
 #include <wx/translation.h>
 
 #include "pns_multi_line_placer.h"
@@ -40,6 +41,12 @@
 
 namespace PNS
 {
+
+/**
+ * Flag to enable multi-track router tracing, set WXTRACE=KICAD_PNS_MULTI to see it.
+ */
+static const wxChar traceMultiTrack[] = wxT( "KICAD_PNS_MULTI" );
+
 
 /**
  * Return the unit left hand normal of \a aDir, or a null vector if \a aDir is null.
@@ -66,6 +73,8 @@ MULTI_LINE_PLACER::MULTI_LINE_PLACER( ROUTER* aRouter ) :
     m_lastNode = nullptr;
     m_currentLayer = 0;
     m_startDiagonal = false;
+    m_posture = false;
+    m_endAdjust = false;
     m_orthoMode = false;
     m_ranksFrozen = false;
     m_naturalPitch = 0;
@@ -551,6 +560,31 @@ static std::vector<VECTOR2I> chainPoints( const SHAPE_LINE_CHAIN& aChain )
 }
 
 
+/**
+ * Return the direction a track joining \a aJoint should arrive with to continue the single track
+ * ending there, or a null vector if the joint is not a plain track end.
+ */
+static VECTOR2I trackArrival( const JOINT* aJoint )
+{
+    if( !aJoint || aJoint->LinkCount() != 1 )
+    {
+        return VECTOR2I( 0, 0 );
+    }
+
+    const ITEM* item = aJoint->LinkList().front();
+
+    if( !item->OfKind( ITEM::SEGMENT_T ) )
+    {
+        return VECTOR2I( 0, 0 );
+    }
+
+    const SEG& seg = static_cast<const SEGMENT*>( item )->Seg();
+    VECTOR2I   other = ( seg.A == aJoint->Pos() ) ? seg.B : seg.A;
+
+    return octStep( other - aJoint->Pos() );
+}
+
+
 void MULTI_LINE_PLACER::simpleShapes( const SHAPE_LINE_CHAIN& aLeadPath,
                                       DIRECTION_45::CORNER_MODE aMode,
                                       std::vector<std::vector<VECTOR2I>>& aShapes )
@@ -582,7 +616,7 @@ void MULTI_LINE_PLACER::simpleShapes( const SHAPE_LINE_CHAIN& aLeadPath,
 
         if( laneTarget != lane.start )
         {
-            aShapes[i] = chainPoints( dir.BuildInitialTrace( lane.start, laneTarget, m_startDiagonal, aMode ) );
+            aShapes[i] = chainPoints( dir.BuildInitialTrace( lane.start, laneTarget, m_posture, aMode ) );
         }
     }
 }
@@ -615,12 +649,24 @@ bool MULTI_LINE_PLACER::fanInShapes( const SHAPE_LINE_CHAIN& aLeadPath, const VE
 
     int64_t frontFwd = 0;
     int     maxOffset = 0;
+    int     maxPitch = 0;
 
-    for( const LANE& lane : m_lanes )
+    for( int i = 0; i < LaneCount(); i++ )
     {
+        const LANE& lane = m_lanes[i];
+
         frontFwd = std::max( frontFwd, forwardOf( lane.start ) );
         maxOffset = std::max( maxOffset, std::abs( lane.offset ) );
+
+        if( i != m_leaderIdx )
+        {
+            maxPitch = std::max( maxPitch, lanePitch( lead.net, lane.net ) );
+        }
     }
+
+    // run straight for a pitch past the starts before jogging, so that a jog towards a neighbour
+    // does not cut past the end of the neighbour's start track
+    frontFwd += stepSq * static_cast<int64_t>( std::ceil( maxPitch / stepLen ) );
 
     // all the lanes jog to their slot right after the start point furthest ahead.  the lanes are
     // ranked by their lateral position and every jog starts at the same forward position, so no
@@ -656,7 +702,7 @@ bool MULTI_LINE_PLACER::fanInShapes( const SHAPE_LINE_CHAIN& aLeadPath, const VE
     DIRECTION_45          dir;
     std::vector<VECTOR2I> leadPts = { lead.start };
 
-    for( const VECTOR2I& pt : chainPoints( dir.BuildInitialTrace( gather, aTarget, m_startDiagonal, aMode ) ) )
+    for( const VECTOR2I& pt : leaderTail( gather, aTarget, aMode ) )
     {
         if( leadPts.back() != pt )
         {
@@ -747,26 +793,7 @@ bool MULTI_LINE_PLACER::continuedShapes( const SHAPE_LINE_CHAIN& aLeadPath,
         else
         {
             // inner side of the corner, pull back the end of the previous stage
-            const JOINT* jt = m_world->FindJoint( lane.start, m_currentLayer, lane.net );
-            SEGMENT*     trim = nullptr;
-
-            for( ITEM* item : jt ? jt->LinkList() : std::vector<ITEM*>() )
-            {
-                if( !item->OfKind( ITEM::SEGMENT_T ) )
-                {
-                    continue;
-                }
-
-                SEGMENT* seg = static_cast<SEGMENT*>( item );
-                VECTOR2I other = ( seg->Seg().A == lane.start ) ? seg->Seg().B : seg->Seg().A;
-                VECTOR2I back = lane.start - other;
-
-                if( octStep( back ) == prevStep && VECTOR2L( back ).Dot( VECTOR2L( prevStep ) ) > -along )
-                {
-                    trim = seg;
-                    break;
-                }
-            }
+            SEGMENT* trim = findTrimSegment( lane, prevStep, -along );
 
             if( trim )
             {
@@ -778,7 +805,7 @@ bool MULTI_LINE_PLACER::continuedShapes( const SHAPE_LINE_CHAIN& aLeadPath,
             {
                 // the previous segment is too short, join with a plain corner instead
                 std::vector<VECTOR2I> join =
-                        chainPoints( dir.BuildInitialTrace( lane.start, offs[2], m_startDiagonal ) );
+                        chainPoints( dir.BuildInitialTrace( lane.start, offs[2], m_posture ) );
 
                 if( join.size() >= 2 )
                 {
@@ -823,7 +850,7 @@ void MULTI_LINE_PLACER::applyTrims( NODE* aNode )
 
 
 bool MULTI_LINE_PLACER::findLaneTarget( NET_HANDLE aNet, const VECTOR2I& aNear, int aRadius,
-                                        VECTOR2I& aTarget )
+                                        VECTOR2I& aTarget, VECTOR2I& aArrival )
 {
     BOX2I box( aNear - VECTOR2I( aRadius, aRadius ), VECTOR2I( 2 * aRadius, 2 * aRadius ) );
 
@@ -847,6 +874,7 @@ bool MULTI_LINE_PLACER::findLaneTarget( NET_HANDLE aNet, const VECTOR2I& aNear, 
         {
             bestDist = dist;
             aTarget = jt->Pos();
+            aArrival = trackArrival( jt );
             found = true;
         }
     }
@@ -855,9 +883,13 @@ bool MULTI_LINE_PLACER::findLaneTarget( NET_HANDLE aNet, const VECTOR2I& aNear, 
 }
 
 
-void MULTI_LINE_PLACER::endLaneAt( std::vector<VECTOR2I>& aPts, const VECTOR2I& aTarget )
+void MULTI_LINE_PLACER::endLaneAt( std::vector<VECTOR2I>& aPts, const VECTOR2I& aTarget,
+                                   const VECTOR2I& aArrival )
 {
-    VECTOR2I lastStep = octStep( aPts.back() - aPts[aPts.size() - 2] );
+    // arrive along the track being joined when there is one, so the lane simply continues it,
+    // in the direction the bundle was going otherwise
+    VECTOR2I lastStep = ( aArrival != VECTOR2I( 0, 0 ) ) ? aArrival
+                                                         : octStep( aPts.back() - aPts[aPts.size() - 2] );
 
     aPts.pop_back();
 
@@ -869,10 +901,9 @@ void MULTI_LINE_PLACER::endLaneAt( std::vector<VECTOR2I>& aPts, const VECTOR2I& 
         return;
     }
 
-    // prefer the posture that arrives in the direction the bundle was going
     std::vector<VECTOR2I> best;
 
-    for( bool diagonal : { m_startDiagonal, !m_startDiagonal } )
+    for( bool diagonal : { m_posture, !m_posture } )
     {
         std::vector<VECTOR2I> tail = chainPoints( dir.BuildInitialTrace( from, aTarget, diagonal ) );
 
@@ -889,6 +920,359 @@ void MULTI_LINE_PLACER::endLaneAt( std::vector<VECTOR2I>& aPts, const VECTOR2I& 
     }
 
     aPts.insert( aPts.end(), best.begin() + 1, best.end() );
+}
+
+
+SEGMENT* MULTI_LINE_PLACER::findTrimSegment( const LANE& aLane, const VECTOR2I& aPrevStep,
+                                             int64_t aPullBack )
+{
+    const JOINT* jt = m_world->FindJoint( aLane.start, m_currentLayer, aLane.net );
+
+    if( !jt )
+    {
+        return nullptr;
+    }
+
+    for( ITEM* item : jt->LinkList() )
+    {
+        if( !item->OfKind( ITEM::SEGMENT_T ) )
+        {
+            continue;
+        }
+
+        SEGMENT* seg = static_cast<SEGMENT*>( item );
+        VECTOR2I other = ( seg->Seg().A == aLane.start ) ? seg->Seg().B : seg->Seg().A;
+        VECTOR2I back = aLane.start - other;
+
+        // the segment must run into the lane start and be longer than the pull back
+        if( octStep( back ) == aPrevStep && VECTOR2L( back ).Dot( VECTOR2L( aPrevStep ) ) > aPullBack )
+        {
+            return seg;
+        }
+    }
+
+    return nullptr;
+}
+
+
+bool MULTI_LINE_PLACER::buildShapes( const SHAPE_LINE_CHAIN& aLeadPath, const VECTOR2I& aTarget,
+                                     DIRECTION_45::CORNER_MODE aMode,
+                                     std::vector<std::vector<VECTOR2I>>& aShapes )
+{
+    for( LANE& lane : m_lanes )
+    {
+        lane.trimSeg = nullptr;
+    }
+
+    bool ok = m_ranksFrozen ? continuedShapes( aLeadPath, aShapes )
+                            : fanInShapes( aLeadPath, aTarget, aMode, aShapes );
+
+    if( !ok )
+    {
+        simpleShapes( aLeadPath, aMode, aShapes );
+    }
+
+    return ok;
+}
+
+
+bool MULTI_LINE_PLACER::fitToTargets( std::vector<std::vector<VECTOR2I>>& aShapes,
+                                      const std::vector<VECTOR2I>& aTargets,
+                                      const VECTOR2I& aArrival )
+{
+    std::vector<std::vector<VECTOR2I>> out = aShapes;
+    std::vector<SEGMENT*>              trims( m_lanes.size() );
+    std::vector<VECTOR2I>              trimEnds( m_lanes.size() );
+
+    for( int i = 0; i < LaneCount(); i++ )
+    {
+        trims[i] = m_lanes[i].trimSeg;
+        trimEnds[i] = m_lanes[i].trimEnd;
+    }
+
+    const VECTOR2I prevStep = octStep( m_prevDir );
+
+    for( int i = 0; i < LaneCount(); i++ )
+    {
+        if( i == m_leaderIdx )
+        {
+            continue;
+        }
+
+        const LANE&           lane = m_lanes[i];
+        std::vector<VECTOR2I> pts = out[i];
+        const VECTOR2I&       dest = aTargets[i];
+
+        if( pts.size() < 2 )
+        {
+            return false;
+        }
+
+        // the line the lane comes in on.  at a stage junction that is the previous stage, whose
+        // end can then be moved
+        VECTOR2I inFrom;
+        VECTOR2I inStep;
+        bool     junction = false;
+
+        if( pts.size() == 2 && !m_ranksFrozen )
+        {
+            // a straight lane from its start item, the corner can go anywhere along it
+            inFrom = pts[0];
+            inStep = octStep( pts[1] - pts[0] );
+        }
+        else if( pts.size() == 2 || ( pts.size() == 3 && pts[0] == lane.start && m_ranksFrozen
+                                      && octStep( pts[1] - pts[0] ) == prevStep ) )
+        {
+            if( !m_ranksFrozen || prevStep == VECTOR2I( 0, 0 ) )
+            {
+                return false;
+            }
+
+            inFrom = lane.start;
+            inStep = prevStep;
+            junction = true;
+        }
+        else
+        {
+            inFrom = pts[pts.size() - 3];
+            inStep = octStep( pts[pts.size() - 2] - inFrom );
+        }
+
+        int64_t det = static_cast<int64_t>( aArrival.x ) * inStep.y
+                      - static_cast<int64_t>( inStep.x ) * aArrival.y;
+
+        // parallel lines never meet, a jog would be needed
+        if( det == 0 )
+        {
+            wxLogTrace( traceMultiTrack, wxT( "fit: lane %d comes in parallel to its destination" ), i );
+            return false;
+        }
+
+        // inFrom + inStep * t == dest + aArrival * u
+        VECTOR2L d( dest - inFrom );
+        double   t = static_cast<double>( d.x * -aArrival.y + aArrival.x * d.y ) / det;
+        int64_t  steps = KiROUND( t );
+        VECTOR2I corner = inFrom + inStep * steps;
+
+        // the destination must lie ahead of the new corner
+        if( VECTOR2L( dest - corner ).Dot( VECTOR2L( aArrival ) ) <= 0 )
+        {
+            wxLogTrace( traceMultiTrack, wxT( "fit: lane %d destination is behind its corner" ), i );
+            return false;
+        }
+
+        if( junction )
+        {
+            if( steps >= 0 )
+            {
+                pts = { lane.start, corner, dest };
+                trims[i] = nullptr;
+            }
+            else
+            {
+                SEGMENT* trim = findTrimSegment( lane, inStep, -steps * inStep.SquaredEuclideanNorm() );
+
+                if( !trim )
+                {
+                    wxLogTrace( traceMultiTrack, wxT( "fit: lane %d previous segment too short" ), i );
+                    return false;
+                }
+
+                trims[i] = trim;
+                trimEnds[i] = corner;
+                pts = { corner, dest };
+            }
+        }
+        else
+        {
+            // the corner would fold back over the segment before it
+            if( steps < 0 || ( steps == 0 && pts.size() > 2 ) )
+            {
+                wxLogTrace( traceMultiTrack, wxT( "fit: lane %d corner folds back" ), i );
+                return false;
+            }
+
+            pts[pts.size() - 2] = corner;
+            pts[pts.size() - 1] = dest;
+        }
+
+        out[i] = pts;
+    }
+
+    aShapes = out;
+
+    for( int i = 0; i < LaneCount(); i++ )
+    {
+        m_lanes[i].trimSeg = trims[i];
+        m_lanes[i].trimEnd = trimEnds[i];
+    }
+
+    return true;
+}
+
+
+bool MULTI_LINE_PLACER::findEndTargets( const VECTOR2I& aTarget, const VECTOR2I& aArrival,
+                                        std::vector<VECTOR2I>& aTargets )
+{
+    const VECTOR2I fwd = -aArrival;
+    const VECTOR2I lat( -fwd.y, fwd.x );
+    const VECTOR2D arrivalNormal = leftNormal( aArrival );
+
+    aTargets.assign( m_lanes.size(), VECTOR2I() );
+
+    for( int i = 0; i < LaneCount(); i++ )
+    {
+        const LANE& lane = m_lanes[i];
+
+        if( i == m_leaderIdx )
+        {
+            aTargets[i] = aTarget;
+            continue;
+        }
+
+        VECTOR2I naive = aTarget + VECTOR2I( KiROUND( arrivalNormal.x * lane.offset ),
+                                             KiROUND( arrivalNormal.y * lane.offset ) );
+        VECTOR2I unused;
+
+        if( !findLaneTarget( lane.net, naive, 2 * lanePitch( leader().net, lane.net ), aTargets[i],
+                             unused ) )
+        {
+            wxLogTrace( traceMultiTrack, wxT( "targets: lane %d has no track end nearby" ), i );
+            return false;
+        }
+    }
+
+    // the destination tracks must be in the same order as the bundle or they would cross
+    std::vector<int> byOffset( m_lanes.size() );
+
+    for( int i = 0; i < LaneCount(); i++ )
+    {
+        byOffset[i] = i;
+    }
+
+    std::sort( byOffset.begin(), byOffset.end(),
+               [&]( int aA, int aB )
+               {
+                   return m_lanes[aA].offset < m_lanes[aB].offset;
+               } );
+
+    for( size_t i = 1; i < byOffset.size(); i++ )
+    {
+        // lat points the other way from the bundle offsets
+        int64_t latA = VECTOR2L( aTargets[byOffset[i - 1]] - aTarget ).Dot( VECTOR2L( lat ) );
+        int64_t latB = VECTOR2L( aTargets[byOffset[i]] - aTarget ).Dot( VECTOR2L( lat ) );
+
+        if( latB >= latA )
+        {
+            wxLogTrace( traceMultiTrack, wxT( "targets: destination order differs from the bundle" ) );
+            return false;
+        }
+    }
+
+    return true;
+}
+
+
+bool MULTI_LINE_PLACER::prepareEndAdjust( const VECTOR2I& aTarget, const VECTOR2I& aArrival,
+                                          const std::vector<VECTOR2I>& aTargets )
+{
+    m_endAdjust = false;
+    m_endTails.assign( m_lanes.size(), {} );
+
+    // work backwards from the destination, like the fan-in at the start: forward points away
+    // from the destination, towards the bundle
+    const VECTOR2I fwd = -aArrival;
+    const VECTOR2I lat( -fwd.y, fwd.x );
+    const int64_t  stepSq = fwd.SquaredEuclideanNorm();
+    const double   stepLen = std::sqrt( static_cast<double>( stepSq ) );
+    const std::vector<VECTOR2I>& targets = aTargets;
+
+    auto latOf =
+            [&]( const VECTOR2I& aPt ) -> int64_t
+            {
+                return VECTOR2L( aPt - aTarget ).Dot( VECTOR2L( lat ) );
+            };
+
+    auto forwardOf =
+            [&]( const VECTOR2I& aPt ) -> int64_t
+            {
+                return VECTOR2L( aPt - aTarget ).Dot( VECTOR2L( fwd ) );
+            };
+
+    int64_t frontFwd = 0;
+    int     maxOffset = 0;
+
+    int maxPitch = 0;
+
+    for( int i = 0; i < LaneCount(); i++ )
+    {
+        frontFwd = std::max( frontFwd, forwardOf( targets[i] ) );
+        maxOffset = std::max( maxOffset, std::abs( m_lanes[i].offset ) );
+
+        if( i != m_leaderIdx )
+        {
+            maxPitch = std::max( maxPitch, lanePitch( leader().net, m_lanes[i].net ) );
+        }
+    }
+
+    // stay straight for a pitch out of the destination tracks before jogging, so that a jog does
+    // not cut past the end of a neighbour's track
+    frontFwd += stepSq * static_cast<int64_t>( std::ceil( maxPitch / stepLen ) );
+
+    // every lane jogs at the same distance from the destination, no two jogs can cross
+    int64_t gatherFwd = frontFwd;
+
+    for( int i = 0; i < LaneCount(); i++ )
+    {
+        int64_t  latNow = latOf( targets[i] );
+        double   latWanted = -m_lanes[i].offset * stepLen;
+        int64_t  jog = KiROUND( ( latWanted - latNow ) / stepSq );
+        int64_t  run = std::max<int64_t>( 0, ceilDiv( frontFwd - forwardOf( targets[i] ), stepSq ) );
+        VECTOR2I jogStart = targets[i] + fwd * run;
+        VECTOR2I jogEnd = jogStart + fwd * std::abs( jog ) + lat * jog;
+
+        gatherFwd = std::max( gatherFwd, forwardOf( jogEnd ) );
+
+        // stored in routing order, from the bundle to the destination
+        m_endTails[i] = { jogEnd, jogStart, targets[i] };
+    }
+
+    // room for the inner lanes of the last corner before the zone
+    gatherFwd += stepSq * static_cast<int64_t>( std::ceil( maxOffset / stepLen ) );
+
+    m_endGather = aTarget + fwd * ceilDiv( gatherFwd, stepSq );
+    m_endArrival = aArrival;
+    m_endAdjust = true;
+
+    return true;
+}
+
+
+std::vector<VECTOR2I> MULTI_LINE_PLACER::leaderTail( const VECTOR2I& aFrom, const VECTOR2I& aTarget,
+                                                     DIRECTION_45::CORNER_MODE aMode )
+{
+    DIRECTION_45 dir;
+
+    if( m_endAdjust )
+    {
+        // reach the transition zone already heading into the destination, then go straight
+        for( bool diagonal : { m_posture, !m_posture } )
+        {
+            std::vector<VECTOR2I> pts =
+                    chainPoints( dir.BuildInitialTrace( aFrom, m_endGather, diagonal, aMode ) );
+
+            if( pts.size() >= 2 && octStep( pts.back() - pts[pts.size() - 2] ) == m_endArrival )
+            {
+                pts.push_back( aTarget );
+                return pts;
+            }
+        }
+
+        // the zone cannot be reached that way from here
+        m_endAdjust = false;
+    }
+
+    return chainPoints( dir.BuildInitialTrace( aFrom, aTarget, m_posture, aMode ) );
 }
 
 
@@ -913,6 +1297,12 @@ bool MULTI_LINE_PLACER::lanesCollide()
 
         if( lane.line.SegmentCount() > 0 && check->QueryColliding( &lane.line, obstacles ) > 0 )
         {
+            const ITEM* obs = obstacles.begin()->m_item;
+
+            wxLogTrace( traceMultiTrack, wxT( "collide: lane net %d hits %s of net %d at (%d, %d)" ),
+                        Router()->GetInterface()->GetNetCode( lane.net ),
+                        obs->KindStr(), Router()->GetInterface()->GetNetCode( obs->Net() ),
+                        obs->Anchor( 0 ).x, obs->Anchor( 0 ).y );
             collides = true;
             break;
         }
@@ -955,8 +1345,36 @@ bool MULTI_LINE_PLACER::routeLanes( const VECTOR2I& aP, ITEM* aEndItem )
         target = lead.start + VECTOR2I( KiROUND( d.x * t ), KiROUND( d.y * t ) );
     }
 
-    DIRECTION_45     dir;
-    SHAPE_LINE_CHAIN leadPath = dir.BuildInitialTrace( lead.start, target, m_startDiagonal, mode );
+    DIRECTION_45 dir;
+
+    m_posture = m_startDiagonal;
+    m_endAdjust = false;
+
+    VECTOR2I arrival;
+
+    // ending on the end of a track of the leader's net: bend so that the leader arrives along
+    // that track, the whole bundle follows
+    if( aEndItem && aEndItem->Net() == lead.net && aEndItem->OfKind( ITEM::SEGMENT_T ) )
+    {
+        arrival = trackArrival( m_world->FindJoint( target, aEndItem ) );
+
+        if( arrival != VECTOR2I( 0, 0 ) )
+        {
+            for( bool diagonal : { m_startDiagonal, !m_startDiagonal } )
+            {
+                std::vector<VECTOR2I> pts =
+                        chainPoints( dir.BuildInitialTrace( lead.start, target, diagonal, mode ) );
+
+                if( pts.size() >= 2 && octStep( pts.back() - pts[pts.size() - 2] ) == arrival )
+                {
+                    m_posture = diagonal;
+                    break;
+                }
+            }
+        }
+    }
+
+    SHAPE_LINE_CHAIN leadPath = dir.BuildInitialTrace( lead.start, target, m_posture, mode );
 
     leadPath.Simplify();
 
@@ -978,6 +1396,12 @@ bool MULTI_LINE_PLACER::routeLanes( const VECTOR2I& aP, ITEM* aEndItem )
         assignRanks( firstDir );
     }
 
+    // joining a destination bus, each follower has a track of its own to end on
+    std::vector<VECTOR2I> endTargets;
+    bool                  haveTargets = firstDir != VECTOR2I( 0, 0 ) && arrival != VECTOR2I( 0, 0 )
+                                        && LaneCount() > 1
+                                        && findEndTargets( target, arrival, endTargets );
+
     for( LANE& lane : m_lanes )
     {
         lane.line = LINE();
@@ -987,23 +1411,66 @@ bool MULTI_LINE_PLACER::routeLanes( const VECTOR2I& aP, ITEM* aEndItem )
         lane.trimSeg = nullptr;
     }
 
+    m_endAdjust = false;
+
     // a bundle that does not move stays empty rather than a set of zero length tracks
     if( firstDir != VECTOR2I( 0, 0 ) )
     {
         std::vector<std::vector<VECTOR2I>> shapes;
 
-        bool ok = m_ranksFrozen ? continuedShapes( leadPath, shapes )
-                                : fanInShapes( leadPath, target, mode, shapes );
+        bool ok = buildShapes( leadPath, target, mode, shapes );
+        bool fitted = false;
 
-        if( !ok )
+        // best fit: move each follower's last corner, or the end of its previous stage, onto the
+        // line of its destination track, no jog needed.  this also works for the plain shapes
+        // used while the destination is too close for the bundle to form
+        if( haveTargets )
         {
-            simpleShapes( leadPath, mode, shapes );
+            fitted = fitToTargets( shapes, endTargets, arrival );
         }
 
-        // ending on the leader's net: the followers end on their own nets close by, which takes
-        // care of destination buses with uneven ends
-        if( aEndItem && aEndItem->Net() == lead.net )
+        wxLogTrace( traceMultiTrack, wxT( "end item %d, arrival (%d, %d), targets %d, fan-in %d, fitted %d" ),
+                    aEndItem ? 1 : 0, arrival.x, arrival.y, haveTargets ? 1 : 0, ok ? 1 : 0,
+                    fitted ? 1 : 0 );
+
+        // otherwise adjust in a transition zone just before the destination
+        if( haveTargets && !fitted && ok && prepareEndAdjust( target, arrival, endTargets ) )
         {
+            SHAPE_LINE_CHAIN adjusted;
+
+            for( const VECTOR2I& pt : leaderTail( lead.start, target, mode ) )
+            {
+                adjusted.Append( pt );
+            }
+
+            if( m_endAdjust && adjusted.SegmentCount() > 0 )
+            {
+                leadPath = adjusted;
+                ok = buildShapes( leadPath, target, mode, shapes );
+            }
+        }
+
+        if( fitted )
+        {
+            // nothing more to do
+        }
+        else if( ok && m_endAdjust )
+        {
+            // each follower leaves the bundle at the transition zone and joins its own track
+            for( int i = 0; i < LaneCount(); i++ )
+            {
+                if( i == m_leaderIdx || shapes[i].size() < 2 )
+                {
+                    continue;
+                }
+
+                shapes[i].pop_back();
+                shapes[i].insert( shapes[i].end(), m_endTails[i].begin(), m_endTails[i].end() );
+            }
+        }
+        else if( aEndItem && aEndItem->Net() == lead.net )
+        {
+            // the followers end on their own nets close by, each on its own
             for( int i = 0; i < LaneCount(); i++ )
             {
                 if( i == m_leaderIdx || shapes[i].size() < 2 )
@@ -1012,11 +1479,12 @@ bool MULTI_LINE_PLACER::routeLanes( const VECTOR2I& aP, ITEM* aEndItem )
                 }
 
                 VECTOR2I laneTarget;
+                VECTOR2I laneArrival;
                 int      radius = 2 * lanePitch( lead.net, m_lanes[i].net );
 
-                if( findLaneTarget( m_lanes[i].net, shapes[i].back(), radius, laneTarget ) )
+                if( findLaneTarget( m_lanes[i].net, shapes[i].back(), radius, laneTarget, laneArrival ) )
                 {
-                    endLaneAt( shapes[i], laneTarget );
+                    endLaneAt( shapes[i], laneTarget, laneArrival );
                 }
             }
         }
@@ -1136,7 +1604,13 @@ bool MULTI_LINE_PLACER::FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForc
         return false;
     }
 
-    if( ( !m_fitOk || lanesCollide() ) && !Settings().AllowDRCViolations() )
+    bool collide = lanesCollide();
+
+    wxLogTrace( traceMultiTrack, wxT( "fix: fitOk %d, collide %d, allow violations %d, mode %d" ),
+                m_fitOk ? 1 : 0, collide ? 1 : 0, Settings().AllowDRCViolations() ? 1 : 0,
+                static_cast<int>( Settings().Mode() ) );
+
+    if( ( !m_fitOk || collide ) && !Settings().AllowDRCViolations() )
     {
         Router()->SetFailureReason( _( "Some of the tracks collide with an obstacle or with each "
                                        "other. Move the cursor, reduce the width or gap, or allow "
@@ -1198,6 +1672,18 @@ bool MULTI_LINE_PLACER::FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForc
         }
     }
 
+    if( realEnd )
+    {
+        // commit while the lanes are still there, the router skips the commit when nothing has
+        // been placed.  committing releases all the branches of the world, including m_world and
+        // m_lastNode
+        Router()->CommitRouting( m_lastNode );
+        m_world = nullptr;
+        m_lastNode = nullptr;
+        m_stages.clear();
+        m_idle = true;
+    }
+
     for( LANE& lane : m_lanes )
     {
         if( lane.line.PointCount() > 0 )
@@ -1214,12 +1700,6 @@ bool MULTI_LINE_PLACER::FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForc
 
     if( realEnd )
     {
-        // committing releases all the branches of the world, including m_world and m_lastNode
-        Router()->CommitRouting( m_lastNode );
-        m_world = nullptr;
-        m_lastNode = nullptr;
-        m_stages.clear();
-        m_idle = true;
         return true;
     }
 
