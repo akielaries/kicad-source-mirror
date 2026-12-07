@@ -70,7 +70,6 @@ MULTI_LINE_PLACER::MULTI_LINE_PLACER( ROUTER* aRouter ) :
     m_ranksFrozen = false;
     m_fitOk = false;
     m_idle = true;
-    m_hasFixedAnything = false;
 }
 
 
@@ -201,7 +200,10 @@ int MULTI_LINE_PLACER::lanePitch( NET_HANDLE aNetA, NET_HANDLE aNetB ) const
 
     int clearance = Router()->GetRuleResolver()->Clearance( &segA, &segB, false );
 
-    return width + std::max( clearance, m_sizes.MinClearance() );
+    // the gap asked for by the user never goes below what the rules require
+    int gap = std::max( { clearance, m_sizes.MinClearance(), Settings().GetMultiTrackGap() } );
+
+    return width + gap;
 }
 
 
@@ -338,24 +340,12 @@ bool MULTI_LINE_PLACER::Start( const VECTOR2I& aP, ITEM* aStartItem )
     m_startDiagonal = false;
     m_ranksFrozen = false;
     m_fitOk = false;
-    m_hasFixedAnything = false;
-
-    initPlacement();
-    updateOffsets();
-
-    return true;
-}
-
-
-void MULTI_LINE_PLACER::initPlacement()
-{
-    m_idle = false;
+    m_stages.clear();
 
     NODE* world = Router()->GetWorld();
 
     world->KillChildren();
-    m_world = world->Branch();
-    m_lastNode = nullptr;
+    initPlacement( world );
 
     // a lane may start in the middle of a track
     for( LANE& lane : m_lanes )
@@ -364,7 +354,22 @@ void MULTI_LINE_PLACER::initPlacement()
         {
             SplitAdjacentSegments( m_world, lane.startItem, lane.start );
         }
+    }
 
+    updateOffsets();
+
+    return true;
+}
+
+
+void MULTI_LINE_PLACER::initPlacement( NODE* aParent )
+{
+    m_idle = false;
+    m_world = aParent->Branch();
+    m_lastNode = nullptr;
+
+    for( LANE& lane : m_lanes )
+    {
         lane.line = LINE();
     }
 }
@@ -605,6 +610,19 @@ bool MULTI_LINE_PLACER::FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForc
         }
     }
 
+    STAGE stage;
+
+    stage.world = m_world;
+    stage.currentStart = m_currentStart;
+    stage.startDiagonal = m_startDiagonal;
+    stage.ranksFrozen = m_ranksFrozen;
+
+    for( const LANE& lane : m_lanes )
+    {
+        stage.starts.push_back( lane.start );
+        stage.startItems.push_back( lane.startItem );
+    }
+
     m_startDiagonal = DIRECTION_45( lead.line.CSegment( -1 ) ).IsDiagonal();
 
     for( LANE& lane : m_lanes )
@@ -617,12 +635,6 @@ bool MULTI_LINE_PLACER::FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForc
         LINE copy( lane.line );
         m_lastNode->Add( copy );
     }
-
-    // committing releases all the branches of the world, including m_world and m_lastNode
-    Router()->CommitRouting( m_lastNode );
-    m_world = nullptr;
-    m_lastNode = nullptr;
-    m_hasFixedAnything = true;
 
     for( LANE& lane : m_lanes )
     {
@@ -640,30 +652,89 @@ bool MULTI_LINE_PLACER::FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForc
 
     if( realEnd )
     {
+        // committing releases all the branches of the world, including m_world and m_lastNode
+        Router()->CommitRouting( m_lastNode );
+        m_world = nullptr;
+        m_lastNode = nullptr;
+        m_stages.clear();
         m_idle = true;
         return true;
     }
 
+    // the fixed stage becomes the parent of the next one, nothing reaches the board until the
+    // routing is finished
+    m_stages.push_back( stage );
     m_ranksFrozen = true;
-    initPlacement();
+    initPlacement( m_lastNode );
 
     return false;
 }
 
 
+std::optional<VECTOR2I> MULTI_LINE_PLACER::UnfixRoute()
+{
+    if( m_idle || m_stages.empty() )
+    {
+        return std::nullopt;
+    }
+
+    STAGE stage = m_stages.back();
+    m_stages.pop_back();
+
+    // drops the fixed stage along with everything routed on top of it
+    stage.world->KillChildren();
+
+    m_world = stage.world;
+    m_lastNode = nullptr;
+    m_currentStart = stage.currentStart;
+    m_currentEnd = stage.currentStart;
+    m_startDiagonal = stage.startDiagonal;
+    m_ranksFrozen = stage.ranksFrozen;
+
+    for( size_t i = 0; i < m_lanes.size(); i++ )
+    {
+        m_lanes[i].start = stage.starts[i];
+        m_lanes[i].startItem = stage.startItems[i];
+        m_lanes[i].line = LINE();
+    }
+
+    return leader().start;
+}
+
+
 bool MULTI_LINE_PLACER::CommitPlacement()
 {
-    // all fixed stages have been committed already
+    // keep the fixed stages, drop the stage in progress
+    if( m_world && !m_stages.empty() )
+    {
+        m_world->KillChildren();
+        Router()->CommitRouting( m_world );
+    }
+
+    m_world = nullptr;
     m_lastNode = nullptr;
+    m_stages.clear();
+
+    for( LANE& lane : m_lanes )
+    {
+        lane.line = LINE();
+    }
+
     return true;
 }
 
 
 bool MULTI_LINE_PLACER::AbortPlacement()
 {
-    if( m_world )
+    // drop the stage in progress only, CommitPlacement() keeps the fixed stages
+    if( m_world && !m_stages.empty() )
     {
         m_world->KillChildren();
+    }
+    else
+    {
+        Router()->GetWorld()->KillChildren();
+        m_world = nullptr;
     }
 
     m_lastNode = nullptr;
@@ -679,6 +750,11 @@ bool MULTI_LINE_PLACER::AbortPlacement()
 
 bool MULTI_LINE_PLACER::HasPlacedAnything() const
 {
+    if( !m_stages.empty() )
+    {
+        return true;
+    }
+
     return std::any_of( m_lanes.begin(), m_lanes.end(),
                         []( const LANE& aLane )
                         {
@@ -697,7 +773,7 @@ bool MULTI_LINE_PLACER::SetLayer( int aLayer )
 
     // vias are not supported yet, so the bundle can only change layers before it leaves
     // its start items
-    if( m_hasFixedAnything )
+    if( !m_stages.empty() )
     {
         return false;
     }

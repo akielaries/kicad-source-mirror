@@ -170,6 +170,10 @@ public:
     int GetSpreadTracksDistance() const { return m_spreadTracksDistance; }
     void SetSpreadTracksDistance( int aDistance ) { m_spreadTracksDistance = aDistance; }
 
+    /// Edge to edge gap between the tracks of a multi-track bundle, 0 for the minimum clearance
+    int GetMultiTrackGap() const { return m_multiTrackGap; }
+    void SetMultiTrackGap( int aGap ) { m_multiTrackGap = aGap; }
+
 private:
     bool m_shoveVias;
     bool m_startDiagonal;
@@ -198,6 +202,7 @@ private:
     int m_shoveIterationLimit;
     int m_viaForcePropIterationLimit;
     int m_spreadTracksDistance;
+    int m_multiTrackGap;
     double m_diffPairGapPickupRatioThreshold;
     double m_diffPairGapCouplingRecognitionThreshold;
     double m_walkaroundHugLengthThreshold;

@@ -20,6 +20,7 @@
 #ifndef __PNS_MULTI_LINE_PLACER_H
 #define __PNS_MULTI_LINE_PLACER_H
 
+#include <optional>
 #include <vector>
 
 #include <math/vector2d.h>
@@ -44,7 +45,8 @@ class ROUTER;
  * followers walk around the obstacles and the previously placed tracks of the bundle, which
  * makes them hug the leader.
  *
- * Every fixed stage is committed to the board, much like the differential pair placer does.
+ * Fixed stages are kept in a chain of node branches, so they can be undone one by one, and are
+ * committed to the board when the routing is finished.
  */
 class MULTI_LINE_PLACER : public PLACEMENT_ALGO
 {
@@ -68,6 +70,9 @@ public:
 
     /// @copydoc PLACEMENT_ALGO::FixRoute()
     bool FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForceFinish ) override;
+
+    /// @copydoc PLACEMENT_ALGO::UnfixRoute()
+    std::optional<VECTOR2I> UnfixRoute() override;
 
     /// @copydoc PLACEMENT_ALGO::CommitPlacement()
     bool CommitPlacement() override;
@@ -117,6 +122,17 @@ private:
         LINE       line;                  ///< current shape of the lane (not owned by any node)
     };
 
+    /// State needed to go back to the beginning of a fixed stage
+    struct STAGE
+    {
+        NODE*                 world = nullptr;   ///< node the stage was routed in
+        std::vector<VECTOR2I> starts;
+        std::vector<ITEM*>    startItems;
+        VECTOR2I              currentStart;
+        bool                  startDiagonal = false;
+        bool                  ranksFrozen = false;
+    };
+
     /// Build the list of lanes from the start items, the leader being the lane of \a aStartItem.
     bool buildLanes( const VECTOR2I& aP, ITEM* aStartItem );
 
@@ -135,7 +151,8 @@ private:
     /// Order in which the lanes are routed: the leader first, then outwards.
     std::vector<int> walkOrder() const;
 
-    void initPlacement();
+    /// Start a new stage from the current lane start points, in a branch of \a aParent.
+    void initPlacement( NODE* aParent );
 
     /// Compute the shapes of all lanes for the cursor position \a aP.
     bool routeLanes( const VECTOR2I& aP );
@@ -152,8 +169,9 @@ private:
     std::vector<LANE> m_lanes;
     int               m_leaderIdx;
 
-    NODE*             m_world;          ///< root branch of the current stage
+    NODE*             m_world;          ///< node holding all fixed stages, routing happens here
     NODE*             m_lastNode;       ///< m_world branch used for display and fixing
+    std::vector<STAGE> m_stages;        ///< fixed stages, most recent last
 
     SIZES_SETTINGS    m_sizes;
     int               m_currentLayer;
@@ -166,7 +184,6 @@ private:
     bool              m_ranksFrozen;    ///< lanes are lined up after the first fix
     bool              m_fitOk;
     bool              m_idle;
-    bool              m_hasFixedAnything;
 };
 
 } // namespace PNS
