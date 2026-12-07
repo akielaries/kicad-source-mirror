@@ -47,6 +47,7 @@ using namespace std::placeholders;
 #include <pcb_track.h>
 #include <pcbnew_id.h>
 #include <dialogs/dialog_pns_settings.h>
+#include <dialogs/dialog_multi_track_dimensions.h>
 #include <dialogs/dialog_pns_diff_pair_dimensions.h>
 #include <dialogs/dialog_track_via_size.h>
 #include <dialogs/dialog_router_save_test_case.h>
@@ -2112,9 +2113,18 @@ void ROUTER_TOOL::performRouting( VECTOR2D aStartPosition )
         {
             frame()->GetCanvas()->SetCurrentCursor( KICURSOR::ARROW );
             controls()->SetAutoPan( false );
+
+            if( m_router->Mode() == PNS::PNS_MODE_ROUTE_MULTI )
+            {
+                multiTrackDimensionsDialog();
+                updateEndItem( *evt );
+                m_router->Move( m_endSnapPoint, m_endItem );
+            }
+            else
             {
                 m_toolMgr->RunAction( ACT_CustomTrackWidth );
             }
+
             controls()->SetAutoPan( true );
             setCursor();
             UpdateMessagePanel();
@@ -4033,6 +4043,33 @@ int ROUTER_TOOL::InlineBreakTrack( const TOOL_EVENT& aEvent )
     frame()->UndoRedoBlock( false );
 
     return 0;
+}
+
+
+void ROUTER_TOOL::multiTrackDimensionsDialog()
+{
+    BOARD_DESIGN_SETTINGS&       bds = board()->GetDesignSettings();
+    std::vector<PNS::NET_HANDLE> nets = m_router->GetCurrentNets();
+    int                          netclassWidth = bds.GetCurrentTrackWidth();
+
+    // the bundle uses the netclass of its leader, which is the first net
+    if( !nets.empty() && nets[0] )
+    {
+        NETINFO_ITEM* net = static_cast<NETINFO_ITEM*>( nets[0] );
+
+        if( net->GetNetClass() && net->GetNetClass()->HasTrackWidth() )
+        {
+            netclassWidth = net->GetNetClass()->GetTrackWidth();
+        }
+    }
+
+    DIALOG_MULTI_TRACK_DIMENSIONS dlg( frame(), bds, m_router->Settings(), netclassWidth );
+
+    if( dlg.ShowModal() == wxID_OK )
+    {
+        TOOL_EVENT dummy;
+        onTrackViaSizeChanged( dummy );
+    }
 }
 
 

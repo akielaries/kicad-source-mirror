@@ -116,6 +116,9 @@ private:
     void restoreSelection( const PCB_SELECTION& aOriginalSelection );
 
     void handleCommonEvents( TOOL_EVENT& evt );
+
+    /// Edit the track width and gap of the multi-track router.
+    void multiTrackDimensionsDialog();
     int handleLayerSwitch( const TOOL_EVENT& aEvent, bool aForceVia );
     int handlePnSCornerModeChange( const TOOL_EVENT& aEvent );
 

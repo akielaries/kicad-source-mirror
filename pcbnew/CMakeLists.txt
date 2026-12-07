@@ -185,6 +185,7 @@ set( PCBNEW_DIALOGS
     dialogs/dialog_microvia_stack_base.cpp
     dialogs/dialog_track_via_properties.cpp
     dialogs/dialog_track_via_properties_base.cpp
+    dialogs/dialog_multi_track_dimensions.cpp
     dialogs/dialog_track_via_size.cpp
     dialogs/dialog_track_via_size_base.cpp
     dialogs/dialog_tuning_pattern_properties.cpp
