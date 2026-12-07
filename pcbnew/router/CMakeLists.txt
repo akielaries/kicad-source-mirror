@@ -56,6 +56,7 @@ set( PCBNEW_PNS_SRCS
     pns_via.cpp
     pns_walkaround.cpp
     pns_multi_dragger.cpp
+    pns_multi_line_placer.cpp
     pns_tracks_spreader.cpp
     router_preview_item.cpp
     router_status_view_item.cpp
@@ -98,6 +99,7 @@ set( PCBNEW_PNS_QA_SRCS
     pns_via.cpp
     pns_walkaround.cpp
     pns_multi_dragger.cpp
+    pns_multi_line_placer.cpp
     router_preview_item.cpp
 )
 

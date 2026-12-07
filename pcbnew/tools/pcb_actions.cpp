@@ -3112,6 +3112,18 @@ TOOL_ACTION PCB_ACTIONS::routeDiffPair( TOOL_ACTION_ARGS()
         .Flags( AF_ACTIVATE )
         .Parameter( PNS::PNS_MODE_ROUTE_DIFF_PAIR ) );
 
+TOOL_ACTION PCB_ACTIONS::routeMultipleTracks( TOOL_ACTION_ARGS()
+        .Name( "pcbnew.InteractiveRouter.MultipleTracks" )
+        .Scope( AS_GLOBAL )
+        .DefaultHotkey( MD_ALT + 'M' )
+        .FriendlyName( _( "Route Multiple Tracks" ) )
+        .Tooltip( _( "Route the selected pads, vias or track ends together as a bundle of "
+                     "parallel tracks" ) )
+        .Icon( BITMAPS::add_tracks )
+        .ToolbarState( TOOLBAR_STATE::TOGGLE )
+        .Flags( AF_ACTIVATE )
+        .Parameter( PNS::PNS_MODE_ROUTE_MULTI ) );
+
 TOOL_ACTION PCB_ACTIONS::routerSettingsDialog( TOOL_ACTION_ARGS()
         .Name( "pcbnew.InteractiveRouter.SettingsDialog" )
         .Scope( AS_GLOBAL )

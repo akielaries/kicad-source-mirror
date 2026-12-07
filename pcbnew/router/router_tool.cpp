@@ -1825,6 +1825,23 @@ bool ROUTER_TOOL::prepareInteractive( VECTOR2D aStartPosition )
                     recolorPending = false;
             }
         }
+        else if( m_router->Mode() == PNS::PNS_MODE_ROUTE_MULTI )
+        {
+            std::set<PNS::NET_HANDLE> nets = { m_startItem->Net() };
+
+            for( const PNS::ITEM* item : m_multiTrackItems.CItems() )
+            {
+                if( item->Net() )
+                {
+                    nets.insert( item->Net() );
+                }
+            }
+
+            if( highlightNets( true, nets ) )
+            {
+                recolorPending = false;
+            }
+        }
         else
         {
             if( highlightNets( true, { m_startItem->Net() } ) )
@@ -1838,7 +1855,7 @@ bool ROUTER_TOOL::prepareInteractive( VECTOR2D aStartPosition )
 
     controls()->SetAutoPan( true );
 
-    if( !m_router->StartRouting( m_startSnapPoint, m_startItem, pnsLayer ) )
+    if( !m_router->StartRouting( m_startSnapPoint, m_startItem, pnsLayer, m_multiTrackItems ) )
     {
         // It would make more sense to leave the net highlighted as the higher-contrast mode
         // makes the router clearances more visible.  However, since we just started routing
@@ -2711,6 +2728,199 @@ int ROUTER_TOOL::SpreadTracks( const TOOL_EVENT& aEvent )
     setSelectableItemMask( PNS::ITEM::ANY_T );
     controls->ForceCursorPosition( false );
     highlightNets( false );
+
+    return 0;
+}
+
+
+int ROUTER_TOOL::RouteMultipleTracks( const TOOL_EVENT& aEvent )
+{
+    PCB_EDIT_FRAME* frame = getEditFrame<PCB_EDIT_FRAME>();
+    VIEW_CONTROLS*  controls = getViewControls();
+
+    if( m_router->RoutingInProgress() )
+    {
+        return 0;
+    }
+
+    const PCB_SELECTION curSelection = m_toolMgr->GetTool<PCB_SELECTION_TOOL>()->GetSelection();
+
+    std::vector<BOARD_CONNECTED_ITEM*> boardItems;
+    std::set<int>                      netCodes;
+
+    for( EDA_ITEM* item : curSelection.GetItemsSortedBySelectionOrder() )
+    {
+        if( item->Type() == PCB_FOOTPRINT_T )
+        {
+            for( PAD* pad : static_cast<FOOTPRINT*>( item )->Pads() )
+            {
+                boardItems.push_back( pad );
+            }
+        }
+        else if( item->Type() == PCB_PAD_T || item->Type() == PCB_VIA_T || item->Type() == PCB_TRACE_T
+                 || item->Type() == PCB_ARC_T )
+        {
+            boardItems.push_back( static_cast<BOARD_CONNECTED_ITEM*>( item ) );
+        }
+    }
+
+    for( BOARD_CONNECTED_ITEM* item : boardItems )
+    {
+        if( item->GetNetCode() > 0 )
+        {
+            netCodes.insert( item->GetNetCode() );
+        }
+    }
+
+    if( netCodes.size() < 2 )
+    {
+        frame->ShowInfoBarError( _( "Select pads, vias or tracks of at least two nets to route "
+                                    "multiple tracks." ) );
+        return 0;
+    }
+
+    auto loadStartItems =
+            [&]()
+            {
+                m_multiTrackItems.Clear();
+
+                for( BOARD_CONNECTED_ITEM* item : boardItems )
+                {
+                    if( PNS::ITEM* ritem = m_router->GetWorld()->FindItemByParent( item ) )
+                    {
+                        m_multiTrackItems.Add( ritem );
+                    }
+                }
+            };
+
+    auto setCursor =
+            [&]()
+            {
+                frame->GetCanvas()->SetCurrentCursor( KICURSOR::PENCIL );
+            };
+
+    TOOL_EVENT         originalEvent = aEvent; // This can change out from under us when the event loop runs
+    SCOPED_TOOL_PUSHER raii( frame, originalEvent );
+
+    m_toolMgr->RunAction( ACTIONS::selectionClear );
+    Activate();
+
+    // Must be done after Activate() so that it gets set into the correct context
+    controls->ShowCursor( true );
+    controls->ForceCursorPosition( false );
+    setCursor();
+
+    m_router->SetMode( PNS::PNS_MODE_ROUTE_MULTI );
+    m_cancelled = false;
+
+    if( aEvent.HasPosition() )
+    {
+        m_toolMgr->PrimeTool( aEvent.Position() );
+    }
+
+    loadStartItems();
+
+    frame->ShowInfoBarMsg( _( "Click on one of the selected items to start routing the tracks." ) );
+
+    bool routed = false;
+    bool itemsStale = false;
+
+    while( TOOL_EVENT* evt = Wait() )
+    {
+        // Snapping uses ViewGetLOD(), which uses the layerVisibilityCache.  Catch any visibility
+        // changes while routing.
+        m_toolMgr->GetView()->SyncLayerVisibilityCache();
+
+        if( !evt->IsDrag() )
+        {
+            setCursor();
+        }
+
+        if( evt->IsCancelInteractive() )
+        {
+            m_cancelled = true;
+            break;
+        }
+        else if( evt->IsActivate() )
+        {
+            if( evt->IsMoveTool() || evt->IsEditorTool() )
+            {
+                // Make sure we come back after the move tool runs
+                frame->PushTool( originalEvent );
+            }
+
+            break;
+        }
+        else if( evt->Action() == TA_UNDO_REDO_PRE )
+        {
+            // the selected items may not survive the undo, so stop once the world is back
+            m_router->ClearWorld();
+            m_multiTrackItems.Clear();
+            itemsStale = true;
+        }
+        else if( evt->Action() == TA_UNDO_REDO_POST
+                 || ( evt->Action() == TA_MODEL_CHANGE && !isWorldInSync() ) )
+        {
+            m_router->SyncWorld();
+
+            if( itemsStale )
+            {
+                break;
+            }
+
+            loadStartItems();
+        }
+        else if( evt->IsMotion() || evt->IsAction( &ACTIONS::refreshPreview ) )
+        {
+            updateStartItem( *evt );
+        }
+        else if( evt->IsClick( BUT_LEFT ) || evt->IsAction( &ACTIONS::cursorClick ) )
+        {
+            updateStartItem( *evt );
+
+            if( !m_startItem || !netCodes.count( m_iface->GetNetCode( m_startItem->Net() ) ) )
+            {
+                frame->ShowInfoBarError( _( "Start routing from one of the selected items." ) );
+            }
+            else if( evt->HasPosition() )
+            {
+                frame->GetInfoBar()->Dismiss();
+                loadStartItems();
+
+                routed = true;
+                performRouting( evt->Position() );
+                break;
+            }
+        }
+        else if( evt->IsClick( BUT_RIGHT ) )
+        {
+            m_menu->ShowContextMenu( selection() );
+        }
+        else
+        {
+            evt->SetPassEvent();
+        }
+
+        if( m_cancelled )
+        {
+            break;
+        }
+    }
+
+    frame->GetInfoBar()->Dismiss();
+
+    m_multiTrackItems.Clear();
+    m_router->ClearViewDecorations();
+    m_startItem = nullptr;
+
+    controls->ForceCursorPosition( false );
+    frame->GetCanvas()->SetCurrentCursor( KICURSOR::ARROW );
+
+    // the routed items may have replaced some of the selected ones
+    if( m_cancelled && !routed && !itemsStale )
+    {
+        restoreSelection( curSelection );
+    }
 
     return 0;
 }
@@ -4024,6 +4234,7 @@ void ROUTER_TOOL::setTransitions()
     Go( &ROUTER_TOOL::InlineDrag,             PCB_ACTIONS::routerInlineDrag.MakeEvent() );
     Go( &ROUTER_TOOL::InlineBreakTrack,       PCB_ACTIONS::breakTrack.MakeEvent() );
     Go( &ROUTER_TOOL::SpreadTracks,           PCB_ACTIONS::routerSpreadTracks.MakeEvent() );
+    Go( &ROUTER_TOOL::RouteMultipleTracks,    PCB_ACTIONS::routeMultipleTracks.MakeEvent() );
     
     Go( &ROUTER_TOOL::onViaCommand,           ACT_PlaceThroughVia.MakeEvent() );
     Go( &ROUTER_TOOL::onViaCommand,           ACT_PlaceBlindVia.MakeEvent() );

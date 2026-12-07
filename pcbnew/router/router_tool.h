@@ -71,6 +71,7 @@ public:
     int RouteSelected( const TOOL_EVENT& aEvent );
     int OptimizeSelected( const TOOL_EVENT& aEvent );
     int SpreadTracks( const TOOL_EVENT& aEvent );
+    int RouteMultipleTracks( const TOOL_EVENT& aEvent );
 
     int InlineBreakTrack( const TOOL_EVENT& aEvent );
     bool CanInlineDrag();
@@ -165,6 +166,9 @@ private:
     std::vector<PENDING_STACK_EXPANSION> m_pendingStackedExpansions;
 
     bool m_stackDropAwaitingVia = false;
+
+    // Start items of the bundle being routed by RouteMultipleTracks(), empty otherwise.
+    PNS::ITEM_SET m_multiTrackItems;
 
     // Vias already expandable when the first drop was armed; the route did not create these.
     std::set<KIID> m_preRouteExpandableVias;

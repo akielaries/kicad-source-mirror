@@ -1,0 +1,174 @@
+/*
+ * KiRouter - a push-and-(sometimes-)shove PCB router
+ *
+ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
+ *
+ * This program is free software: you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the
+ * Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#ifndef __PNS_MULTI_LINE_PLACER_H
+#define __PNS_MULTI_LINE_PLACER_H
+
+#include <vector>
+
+#include <math/vector2d.h>
+#include <geometry/direction45.h>
+
+#include "pns_line.h"
+#include "pns_node.h"
+#include "pns_placement_algo.h"
+#include "pns_sizes_settings.h"
+
+namespace PNS
+{
+
+class ROUTER;
+
+/**
+ * Multi-track (bus) placement algorithm.
+ *
+ * Routes a group of tracks belonging to different nets at once.  One of the tracks (the
+ * leader) follows the cursor, the remaining ones (followers) run parallel to it at the minimum
+ * pitch allowed by the track width and the clearance rules.  In walkaround and shove modes the
+ * followers walk around the obstacles and the previously placed tracks of the bundle, which
+ * makes them hug the leader.
+ *
+ * Every fixed stage is committed to the board, much like the differential pair placer does.
+ */
+class MULTI_LINE_PLACER : public PLACEMENT_ALGO
+{
+public:
+    MULTI_LINE_PLACER( ROUTER* aRouter );
+    ~MULTI_LINE_PLACER();
+
+    /**
+     * Set the items (pads, vias, tracks) the bundle starts from.  One track is routed for
+     * each distinct net found among them.  Must be called before Start().
+     */
+    void SetStartItems( const ITEM_SET& aItems ) { m_startItems = aItems; }
+
+    const ITEM_SET& GetStartItems() const { return m_startItems; }
+
+    /// @copydoc PLACEMENT_ALGO::Start()
+    bool Start( const VECTOR2I& aP, ITEM* aStartItem ) override;
+
+    /// @copydoc PLACEMENT_ALGO::Move()
+    bool Move( const VECTOR2I& aP, ITEM* aEndItem ) override;
+
+    /// @copydoc PLACEMENT_ALGO::FixRoute()
+    bool FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForceFinish ) override;
+
+    /// @copydoc PLACEMENT_ALGO::CommitPlacement()
+    bool CommitPlacement() override;
+
+    /// @copydoc PLACEMENT_ALGO::AbortPlacement()
+    bool AbortPlacement() override;
+
+    /// @copydoc PLACEMENT_ALGO::HasPlacedAnything()
+    bool HasPlacedAnything() const override;
+
+    /// @copydoc PLACEMENT_ALGO::SetLayer()
+    bool SetLayer( int aLayer ) override;
+
+    /// Return the routed tracks, the leader first.
+    const ITEM_SET Traces() override;
+
+    const VECTOR2I& CurrentStart() const override { return m_currentStart; }
+
+    const VECTOR2I& CurrentEnd() const override { return m_currentEnd; }
+
+    /// Return the nets of all routed tracks, the leader first.
+    const std::vector<NET_HANDLE> CurrentNets() const override;
+
+    int CurrentLayer() const override { return m_currentLayer; }
+
+    NODE* CurrentNode( bool aLoopsRemoved = false ) const override;
+
+    void FlipPosture() override;
+
+    void UpdateSizes( const SIZES_SETTINGS& aSizes ) override;
+
+    void SetOrthoMode( bool aOrthoMode ) override;
+
+    void GetModifiedNets( std::vector<NET_HANDLE>& aNets ) const override;
+
+    /// Return the number of tracks in the bundle.
+    int LaneCount() const { return static_cast<int>( m_lanes.size() ); }
+
+private:
+    struct LANE
+    {
+        NET_HANDLE net = nullptr;
+        ITEM*      startItem = nullptr;   ///< item the lane starts from, null after a fix
+        VECTOR2I   start;                 ///< start point of the current stage
+        int        rank = 0;              ///< position across the bundle, leader is 0
+        int        offset = 0;            ///< signed lateral distance from the leader
+        LINE       line;                  ///< current shape of the lane (not owned by any node)
+    };
+
+    /// Build the list of lanes from the start items, the leader being the lane of \a aStartItem.
+    bool buildLanes( const VECTOR2I& aP, ITEM* aStartItem );
+
+    /// Pick the point a lane should start from for a given start item.
+    VECTOR2I laneStartPoint( ITEM* aItem, const VECTOR2I& aRef ) const;
+
+    /// Sort the lanes across the routing direction \a aDir and compute their lateral offsets.
+    void assignRanks( const VECTOR2I& aDir );
+
+    /// Recompute the lateral offsets of the lanes using the current sizes and clearances.
+    void updateOffsets();
+
+    /// Minimum center to center distance between the tracks of two nets.
+    int lanePitch( NET_HANDLE aNetA, NET_HANDLE aNetB ) const;
+
+    /// Order in which the lanes are routed: the leader first, then outwards.
+    std::vector<int> walkOrder() const;
+
+    void initPlacement();
+
+    /// Compute the shapes of all lanes for the cursor position \a aP.
+    bool routeLanes( const VECTOR2I& aP );
+
+    /// Walk a lane around the obstacles of \a aNode. Returns false if it got stuck.
+    bool walkLane( NODE* aNode, LINE& aLine );
+
+    void updateLeadingRatLines();
+
+    LANE& leader() { return m_lanes[m_leaderIdx]; }
+    const LANE& leader() const { return m_lanes[m_leaderIdx]; }
+
+    ITEM_SET          m_startItems;
+    std::vector<LANE> m_lanes;
+    int               m_leaderIdx;
+
+    NODE*             m_world;          ///< root branch of the current stage
+    NODE*             m_lastNode;       ///< m_world branch used for display and fixing
+
+    SIZES_SETTINGS    m_sizes;
+    int               m_currentLayer;
+
+    VECTOR2I          m_currentStart;
+    VECTOR2I          m_currentEnd;
+
+    bool              m_startDiagonal;
+    bool              m_orthoMode;
+    bool              m_ranksFrozen;    ///< lanes are lined up after the first fix
+    bool              m_fitOk;
+    bool              m_idle;
+    bool              m_hasFixedAnything;
+};
+
+} // namespace PNS
+
+#endif // __PNS_MULTI_LINE_PLACER_H

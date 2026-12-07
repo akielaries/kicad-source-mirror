@@ -283,6 +283,9 @@ public:
     /// Activation of the Push and Shove router (differential pair mode)
     static TOOL_ACTION routeDiffPair;
 
+    /// Activation of the Push and Shove router (multiple tracks mode)
+    static TOOL_ACTION routeMultipleTracks;
+
     static TOOL_ACTION tuneSingleTrack;
     static TOOL_ACTION tuneDiffPair;
     static TOOL_ACTION tuneSkew;

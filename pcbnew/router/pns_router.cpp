@@ -51,6 +51,7 @@
 #include "pns_meander_skew_placer.h"
 #include "pns_dp_meander_placer.h"
 #include "pns_tracks_spreader.h"
+#include "pns_multi_line_placer.h"
 #include "pns_utils.h"
 #include "pns_diff_pair.h"
 
@@ -522,6 +523,14 @@ bool ROUTER::StartRouting( const VECTOR2I& aP, ITEM* aStartItem, int aLayer, con
         static_cast<TRACKS_SPREADER*>( m_placer.get() )->SetSpreadableItems( aAuxItems );
         break;
 
+    case PNS_MODE_ROUTE_MULTI:
+    {
+        auto multiPlacer = std::make_unique<MULTI_LINE_PLACER>( this );
+        multiPlacer->SetStartItems( aAuxItems );
+        m_placer = std::move( multiPlacer );
+        break;
+    }
+
     default:
         return false;
     }
@@ -547,6 +556,16 @@ bool ROUTER::StartRouting( const VECTOR2I& aP, ITEM* aStartItem, int aLayer, con
 
                 for( ITEM* item : spreadable.Items() )
                     logItems.push_back( item );
+            }
+            else if( m_mode == PNS_MODE_ROUTE_MULTI )
+            {
+                for( ITEM* item : aAuxItems.CItems() )
+                {
+                    if( item != aStartItem )
+                    {
+                        logItems.push_back( item );
+                    }
+                }
             }
 
             m_logger->LogM( LOGGER::EVT_START_ROUTE, aP, logItems, &m_sizes, m_placer->CurrentLayer() );
