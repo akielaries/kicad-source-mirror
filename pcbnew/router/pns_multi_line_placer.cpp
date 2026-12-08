@@ -421,6 +421,7 @@ bool MULTI_LINE_PLACER::Start( const VECTOR2I& aP, ITEM* aStartItem )
         }
     }
 
+    alignStarts();
     updateOffsets();
 
     return true;
@@ -582,6 +583,237 @@ static VECTOR2I trackArrival( const JOINT* aJoint )
     VECTOR2I   other = ( seg.A == aJoint->Pos() ) ? seg.B : seg.A;
 
     return octStep( other - aJoint->Pos() );
+}
+
+
+void MULTI_LINE_PLACER::alignStarts()
+{
+    if( LaneCount() < 2 )
+    {
+        return;
+    }
+
+    struct START
+    {
+        int      lane = -1;
+        SEGMENT* stub = nullptr;     ///< last segment, ending at the lane start
+        SEGMENT* before = nullptr;   ///< segment before the stub, null if the stub cannot move
+        VECTOR2I corner;             ///< point shared by the two segments
+        double   lat = 0.0;          ///< lateral position of the start
+    };
+
+    std::vector<START> starts;
+    VECTOR2I           fwd( 0, 0 );
+
+    for( int i = 0; i < LaneCount(); i++ )
+    {
+        const LANE& lane = m_lanes[i];
+
+        if( !lane.startItem || !lane.startItem->OfKind( ITEM::SEGMENT_T ) )
+        {
+            return;
+        }
+
+        const JOINT* jt = m_world->FindJoint( lane.start, m_currentLayer, lane.net );
+
+        if( !jt || jt->LinkCount() != 1 || jt->LinkList().front() != lane.startItem )
+        {
+            return;
+        }
+
+        START st;
+        st.lane = i;
+        st.stub = static_cast<SEGMENT*>( lane.startItem );
+
+        const SEG& seg = st.stub->Seg();
+        st.corner = ( seg.A == lane.start ) ? seg.B : seg.A;
+
+        VECTOR2I d = lane.start - st.corner;
+
+        if( d.x != 0 && d.y != 0 && std::abs( d.x ) != std::abs( d.y ) )
+        {
+            return;
+        }
+
+        // all the start tracks must point the same way
+        if( fwd == VECTOR2I( 0, 0 ) )
+        {
+            fwd = octStep( d );
+        }
+        else if( octStep( d ) != fwd )
+        {
+            return;
+        }
+
+        const JOINT* cornerJt = m_world->FindJoint( st.corner, m_currentLayer, lane.net );
+
+        if( cornerJt && cornerJt->LinkCount() == 2 )
+        {
+            for( ITEM* item : cornerJt->LinkList() )
+            {
+                if( item != st.stub && item->OfKind( ITEM::SEGMENT_T ) )
+                {
+                    st.before = static_cast<SEGMENT*>( item );
+                }
+            }
+        }
+
+        starts.push_back( st );
+    }
+
+    const VECTOR2I lat( -fwd.y, fwd.x );
+    const double   stepLen = lat.EuclideanNorm() > 1.0 ? M_SQRT2 : 1.0;
+    const VECTOR2I origin = leader().start;
+
+    for( START& st : starts )
+    {
+        st.lat = VECTOR2D( m_lanes[st.lane].start - origin ).Dot( VECTOR2D( lat ) ) / stepLen;
+    }
+
+    std::sort( starts.begin(), starts.end(),
+               []( const START& aA, const START& aB )
+               {
+                   return aA.lat < aB.lat;
+               } );
+
+    // keep the spacing of the tightest pair when it is wide enough, the minimum one otherwise
+    double minGap = std::numeric_limits<double>::max();
+    int    maxPitch = 0;
+
+    for( size_t i = 1; i < starts.size(); i++ )
+    {
+        minGap = std::min( minGap, starts[i].lat - starts[i - 1].lat );
+        maxPitch = std::max( maxPitch, lanePitch( m_lanes[starts[i - 1].lane].net,
+                                                  m_lanes[starts[i].lane].net ) );
+    }
+
+    double pitch = ( Settings().GetMultiTrackGap() == 0 && minGap >= maxPitch ) ? minGap : 0.0;
+
+    std::vector<double> slot( starts.size(), 0.0 );
+
+    for( size_t i = 1; i < starts.size(); i++ )
+    {
+        int minPitch = lanePitch( m_lanes[starts[i - 1].lane].net, m_lanes[starts[i].lane].net );
+
+        slot[i] = slot[i - 1] + std::max( pitch, static_cast<double>( minPitch ) );
+    }
+
+    // the track that keeps the most tracks where they are stays put
+    const double tolerance = 1000.0;
+    int          bestAnchor = -1;
+    int          bestMoves = std::numeric_limits<int>::max();
+
+    for( size_t a = 0; a < starts.size(); a++ )
+    {
+        int  moves = 0;
+        bool possible = true;
+
+        for( size_t i = 0; i < starts.size(); i++ )
+        {
+            double shift = starts[a].lat + slot[i] - slot[a] - starts[i].lat;
+
+            if( std::abs( shift ) > tolerance )
+            {
+                moves++;
+                possible = possible && starts[i].before;
+            }
+        }
+
+        bool better = moves < bestMoves
+                      || ( moves == bestMoves && starts[a].lane == m_leaderIdx );
+
+        if( possible && better )
+        {
+            bestAnchor = static_cast<int>( a );
+            bestMoves = moves;
+        }
+    }
+
+    if( bestAnchor < 0 || bestMoves == 0 )
+    {
+        return;
+    }
+
+    for( size_t i = 0; i < starts.size(); i++ )
+    {
+        const START& st = starts[i];
+        LANE&        lane = m_lanes[st.lane];
+        double       shift = starts[bestAnchor].lat + slot[i] - slot[bestAnchor] - st.lat;
+
+        if( std::abs( shift ) <= tolerance )
+        {
+            continue;
+        }
+
+        VECTOR2I newStart = lane.start + lat * KiROUND( shift / stepLen );
+
+        // the corner slides along the segment before the stub, onto the moved stub line
+        const SEG& before = st.before->Seg();
+        VECTOR2I   far = ( before.A == st.corner ) ? before.B : before.A;
+        VECTOR2I   back = st.corner - far;
+
+        OPT_VECTOR2I newCorner = SEG( far, st.corner ).IntersectLines( SEG( newStart, newStart + fwd ) );
+
+        if( !newCorner || octStep( back ) == fwd || octStep( back ) == -fwd )
+        {
+            continue;
+        }
+
+        bool beforeOk = VECTOR2L( *newCorner - far ).Dot( VECTOR2L( back ) ) > 0;
+        bool stubOk = VECTOR2L( newStart - *newCorner ).Dot( VECTOR2L( fwd ) )
+                      >= static_cast<int64_t>( st.stub->Width() ) * stepLen;
+
+        if( !beforeOk || !stubOk )
+        {
+            continue;
+        }
+
+        std::unique_ptr<SEGMENT> newBefore( st.before->Clone() );
+        std::unique_ptr<SEGMENT> newStub( st.stub->Clone() );
+
+        newBefore->SetEnds( far, *newCorner );
+        newStub->SetEnds( *newCorner, newStart );
+
+        // try it in a scratch branch first, so that a collision leaves the track alone
+        NODE* test = m_world->Branch();
+
+        test->Remove( st.before );
+        test->Remove( st.stub );
+
+        SEGMENT* testBefore = newBefore->Clone();
+        SEGMENT* testStub = newStub->Clone();
+
+        test->Add( std::unique_ptr<SEGMENT>( testBefore ), true );
+        test->Add( std::unique_ptr<SEGMENT>( testStub ), true );
+
+        bool collides = test->CheckColliding( testBefore ) || test->CheckColliding( testStub );
+
+        delete test;
+
+        wxLogTrace( traceMultiTrack, wxT( "align: lane %d shift %.0f, collides %d" ), st.lane,
+                    shift, collides ? 1 : 0 );
+
+        if( collides )
+        {
+            continue;
+        }
+
+        SEGMENT* stubPtr = newStub.get();
+
+        m_world->Remove( st.before );
+        m_world->Remove( st.stub );
+        m_world->Add( std::move( newBefore ), true );
+        m_world->Add( std::move( newStub ), true );
+
+        lane.start = newStart;
+        lane.startItem = stubPtr;
+
+        if( st.lane == m_leaderIdx )
+        {
+            m_currentStart = newStart;
+            m_currentEnd = newStart;
+        }
+    }
 }
 
 

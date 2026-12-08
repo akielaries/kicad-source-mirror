@@ -156,7 +156,10 @@ ITEM* ITEM_SET::FindSegment( const SEG& aSeg ) const
         // fixme: biconnected concept
         if( auto seg = dyn_cast<SEGMENT*>( item ) )
         {
-            if( seg->Seg() == aSeg )
+            const SEG& s = seg->Seg();
+
+            // assembled lines may run either way along a segment
+            if( ( s.A == aSeg.A && s.B == aSeg.B ) || ( s.A == aSeg.B && s.B == aSeg.A ) )
                 return seg;
         }
     }

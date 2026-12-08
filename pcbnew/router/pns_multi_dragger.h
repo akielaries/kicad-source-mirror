@@ -160,6 +160,12 @@ private:
     bool multidragShove ( std::vector<MDRAG_LINE>& aCompletedLines );
     bool multidragWalkaround ( std::vector<MDRAG_LINE>& aCompletedLines );
     void restoreLeaderSegments( std::vector<MDRAG_LINE>& aCompletedLines );
+
+    /**
+     * Pick the segment each line drags in segment mode: the selected segment of the primary line
+     * nearest to \a aP, and on the other lines the selected segment parallel to it.
+     */
+    void pickSegmentLeaders( const VECTOR2I& aP, const ITEM_SET& aLeaders );
     int findNewLeaderSegment( const MDRAG_LINE& aLine ) const;
     bool tryWalkaround( NODE* aNode, LINE& aOrig, LINE& aWalk );
     bool reconstructOriginalDpCoupling( DIFF_PAIR& aOrigDP, PNS::ITEM* aAnchorItem, DIFF_PAIR& aReconstructedDP, int& aLeaderSegmentN, int& aLeaderSegmentP );

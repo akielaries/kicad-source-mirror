@@ -503,6 +503,11 @@ bool MULTI_DRAGGER::Start( const VECTOR2I& aP, ITEM_SET& aPrimitives )
         }
     }
 
+    if( m_dragMode == DM_SEGMENT )
+    {
+        pickSegmentLeaders( aP, leaders );
+    }
+
     m_origDraggedItems = aPrimitives;
 
     if( Settings().Mode() == RM_Shove )
@@ -524,6 +529,111 @@ bool MULTI_DRAGGER::Start( const VECTOR2I& aP, ITEM_SET& aPrimitives )
 }
 
 
+void MULTI_DRAGGER::pickSegmentLeaders( const VECTOR2I& aP, const ITEM_SET& aLeaders )
+{
+    MDRAG_LINE* primary = nullptr;
+
+    for( MDRAG_LINE& l : m_mdragLines )
+    {
+        if( l.isPrimaryLine )
+        {
+            primary = &l;
+            break;
+        }
+    }
+
+    if( !primary )
+    {
+        return;
+    }
+
+    // the primary line drags the selected segment closest to the cursor
+    int    best = -1;
+    SEG::ecoord bestDist = std::numeric_limits<SEG::ecoord>::max();
+
+    for( int i = 0; i < primary->originalLine.SegmentCount(); i++ )
+    {
+        const SEG& seg = primary->originalLine.CSegment( i );
+
+        if( !aLeaders.FindSegment( seg ) )
+        {
+            continue;
+        }
+
+        SEG::ecoord d = seg.SquaredDistance( aP );
+
+        if( d < bestDist )
+        {
+            bestDist = d;
+            best = i;
+        }
+    }
+
+    if( best < 0 )
+    {
+        return;
+    }
+
+    primary->leaderSegIndex = best;
+    primary->midSeg = primary->originalLine.CSegment( best );
+
+    const SEG          ref = primary->midSeg;
+    const DIRECTION_45 refDir( ref );
+    const SEG          guide( aP, aP + ( ref.B - ref.A ).Perpendicular() );
+
+    // every other line drags its selected segment parallel to the primary one, preferring the
+    // one crossed by the perpendicular through the cursor, so the whole bundle moves as a unit
+    for( MDRAG_LINE& l : m_mdragLines )
+    {
+        if( &l == primary )
+        {
+            continue;
+        }
+
+        int         lineBest = -1;
+        bool        bestCrosses = false;
+        SEG::ecoord lineBestDist = std::numeric_limits<SEG::ecoord>::max();
+
+        for( int i = 0; i < l.originalLine.SegmentCount(); i++ )
+        {
+            const SEG&         seg = l.originalLine.CSegment( i );
+            const DIRECTION_45 dir( seg );
+
+            if( ( dir != refDir && dir != refDir.Opposite() ) || !aLeaders.FindSegment( seg ) )
+            {
+                continue;
+            }
+
+            OPT_VECTOR2I ip = seg.IntersectLines( guide );
+            bool         crosses = ip && seg.Contains( *ip );
+            SEG::ecoord  d = seg.SquaredDistance( aP );
+
+            if( ( crosses && !bestCrosses ) || ( crosses == bestCrosses && d < lineBestDist ) )
+            {
+                lineBest = i;
+                bestCrosses = crosses;
+                lineBestDist = d;
+            }
+        }
+
+        if( lineBest >= 0 )
+        {
+            l.leaderSegIndex = lineBest;
+        }
+
+        // keep the segment used for the direction check in step with the dragged one
+        if( l.leaderSegIndex >= 0 && l.leaderSegIndex < l.originalLine.SegmentCount() )
+        {
+            l.midSeg = l.originalLine.CSegment( l.leaderSegIndex );
+        }
+        else
+        {
+            l.isDraggable = false;
+        }
+    }
+}
+
+
 void MULTI_DRAGGER::SetMode( PNS::DRAG_MODE aMode )
 {
 }
@@ -533,63 +643,6 @@ PNS::DRAG_MODE MULTI_DRAGGER::Mode() const
 {
     return DM_CORNER;
 }
-
-bool clipToOtherLine( NODE* aNode, const LINE& aRef, LINE& aClipped )
-{
-    std::set<OBSTACLE> obstacles;
-    COLLISION_SEARCH_CONTEXT ctx( obstacles );
-
-    constexpr int clipLengthThreshold = 100;
-
-    //DEBUG_DECORATOR* dbg = ROUTER::GetInstance()->GetInterface()->GetDebugDecorator();
-
-    LINE l( aClipped );
-    SHAPE_LINE_CHAIN tightest;
-
-    bool didClip = false;
-    int curL = l.CLine().Length();
-    int step = curL / 2 - 1;
-
-    while( step > clipLengthThreshold )
-    {
-        SHAPE_LINE_CHAIN sl_tmp( aClipped.CLine() );
-        VECTOR2I pclip = sl_tmp.PointAlong( curL );
-        int idx = sl_tmp.Split( pclip );
-        sl_tmp = sl_tmp.Slice(0, idx);
-
-        l.SetShape( sl_tmp );
-
-        //PNS_DBG( dbg, 3int, pclip, WHITE, 500000, wxT(""));
-
-        if( l.Collide( &aRef, aNode, l.Layer(), &ctx ) )
-        {
-            didClip = true;
-            curL -= step;
-            step /= 2;
-        }
-        else
-        {
-            tightest = std::move( sl_tmp );
-
-            if( didClip )
-            {
-                curL += step;
-                step /= 2;
-            }
-            else
-            {
-                break;
-            }
-        }
-    }
-
-    aClipped.SetShape( tightest );
-
-    return didClip;
-}
-
-
-
 
 const std::vector<NET_HANDLE> MULTI_DRAGGER::CurrentNets() const
 {
@@ -830,20 +883,9 @@ bool MULTI_DRAGGER::multidragMarkObstacles( std::vector<MDRAG_LINE>& aCompletedL
     // by calling ROUTING::CommitRouting(m_lastNode) or simply discard it.
     m_lastNode = m_world->Branch();
 
-
-    for( int l1 = 0; l1 < (int)aCompletedLines.size(); l1++ )
-    {
-        for( int l2 = l1 + 1; l2 < (int)aCompletedLines.size(); l2++ )
-        {
-            const auto& l1l = aCompletedLines[l1].draggedLine;
-            auto l2l        = aCompletedLines[l2].draggedLine;
-
-            if( clipToOtherLine( m_lastNode, l1l, l2l ) )
-                aCompletedLines[l2].draggedLine = l2l;
-        }
-    }
-
-    for ( auto&l : aCompletedLines )
+    // lines are kept whole: clipping them against each other cut tracks short, and the cut
+    // pieces were lost on commit. collisions are only marked, and refuse the commit instead
+    for( auto& l : aCompletedLines )
     {
         m_lastNode->Remove( l.assembledOrigLine );
         m_lastNode->Add( l.draggedLine );
@@ -852,7 +894,12 @@ bool MULTI_DRAGGER::multidragMarkObstacles( std::vector<MDRAG_LINE>& aCompletedL
 
     restoreLeaderSegments( aCompletedLines );
 
-    return true;
+    if( Settings().AllowDRCViolations() )
+    {
+        return true;
+    }
+
+    return !m_lastNode->CheckColliding( m_draggedItems );
 }
 
 bool MULTI_DRAGGER::multidragShove( std::vector<MDRAG_LINE>& aCompletedLines )

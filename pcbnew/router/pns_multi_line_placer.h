@@ -145,6 +145,14 @@ private:
     /// Sort the lanes across the routing direction \a aDir and compute their lateral offsets.
     void assignRanks( const VECTOR2I& aDir );
 
+    /**
+     * Line up the start tracks before routing.  When every lane starts from the free end of a
+     * track and those tracks run parallel, the tracks out of line are moved sideways onto an even
+     * spacing, by sliding the corner before their last segment along the segment before it.
+     * Tracks that cannot be moved cleanly are left alone, the fan-in jogs them later.
+     */
+    void alignStarts();
+
     /// Recompute the lateral offsets of the lanes using the current sizes and clearances.
     void updateOffsets();
 
