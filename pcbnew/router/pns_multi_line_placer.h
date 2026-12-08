@@ -120,8 +120,40 @@ private:
         int        rank = 0;              ///< position across the bundle, leader is 0
         int        offset = 0;            ///< signed lateral distance from the leader
         LINE       line;                  ///< current shape of the lane (not owned by any node)
+        LINE       startNeck;             ///< first part of the lane, at the start track width
+        LINE       endNeck;               ///< last part of the lane, at the destination width
         SEGMENT*   trimSeg = nullptr;     ///< end of the previous stage to pull back, if any
         VECTOR2I   trimEnd;               ///< new end point of \a trimSeg
+
+        /// The non empty parts of the lane, in routing order.
+        std::vector<LINE*> Pieces()
+        {
+            std::vector<LINE*> pieces;
+
+            for( LINE* l : { &startNeck, &line, &endNeck } )
+            {
+                if( l->SegmentCount() > 0 )
+                {
+                    pieces.push_back( l );
+                }
+            }
+
+            return pieces;
+        }
+
+        /// The last non empty part of the lane, or null.
+        LINE* LastPiece()
+        {
+            std::vector<LINE*> pieces = Pieces();
+            return pieces.empty() ? nullptr : pieces.back();
+        }
+
+        void ClearLines()
+        {
+            line = LINE();
+            startNeck = LINE();
+            endNeck = LINE();
+        }
     };
 
     /// State needed to go back to the beginning of a fixed stage
@@ -255,6 +287,13 @@ private:
     bool              m_orthoMode;
     bool              m_ranksFrozen;    ///< lanes are lined up after the first fix
     int               m_naturalPitch;   ///< spacing of an evenly spaced bus the bundle starts from
+
+    // necks: where each lane changes from the start track width to the bundle width, and from
+    // the bundle width to the destination track width.  a width of 0 means no neck
+    std::vector<VECTOR2I> m_startNeckAt;
+    std::vector<int>      m_startNeckWidth;
+    std::vector<VECTOR2I> m_endNeckAt;
+    std::vector<int>      m_endNeckWidth;
     bool              m_fitOk;
     bool              m_idle;
 };

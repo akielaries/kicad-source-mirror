@@ -436,7 +436,7 @@ void MULTI_LINE_PLACER::initPlacement( NODE* aParent )
 
     for( LANE& lane : m_lanes )
     {
-        lane.line = LINE();
+        lane.ClearLines();
     }
 }
 
@@ -817,6 +817,44 @@ void MULTI_LINE_PLACER::alignStarts()
 }
 
 
+/**
+ * Return the width of a track of \a aNet ending at \a aPt, or 0 if there is none.
+ */
+static int trackWidthAt( NODE* aNode, const VECTOR2I& aPt, int aLayer, NET_HANDLE aNet )
+{
+    const JOINT* jt = aNode->FindJoint( aPt, aLayer, aNet );
+
+    if( !jt )
+    {
+        return 0;
+    }
+
+    for( ITEM* item : jt->LinkList() )
+    {
+        if( item->OfKind( ITEM::SEGMENT_T | ITEM::ARC_T ) )
+        {
+            return static_cast<LINKED_ITEM*>( item )->Width();
+        }
+    }
+
+    return 0;
+}
+
+
+/**
+ * Return the width of the track a lane starts from, or 0 if it does not start from a track.
+ */
+static int startTrackWidth( const ITEM* aStartItem )
+{
+    if( aStartItem && aStartItem->OfKind( ITEM::SEGMENT_T | ITEM::ARC_T ) )
+    {
+        return static_cast<const LINKED_ITEM*>( aStartItem )->Width();
+    }
+
+    return 0;
+}
+
+
 void MULTI_LINE_PLACER::simpleShapes( const SHAPE_LINE_CHAIN& aLeadPath,
                                       DIRECTION_45::CORNER_MODE aMode,
                                       std::vector<std::vector<VECTOR2I>>& aShapes )
@@ -920,6 +958,25 @@ bool MULTI_LINE_PLACER::fanInShapes( const SHAPE_LINE_CHAIN& aLeadPath, const VE
         gatherFwd = std::max( gatherFwd, forwardOf( jogEnd[i] ) );
     }
 
+    // lanes starting from tracks of another width keep that width through the jogs, and change
+    // to the bundle width a pitch after the last jog, once they are spaced for it
+    const int width = m_sizes.TrackWidth();
+    bool      startNeck = false;
+    int64_t   neckFwd = 0;
+
+    for( const LANE& lane : m_lanes )
+    {
+        int sw = startTrackWidth( lane.startItem );
+
+        startNeck = startNeck || ( sw > 0 && sw != width );
+    }
+
+    if( startNeck )
+    {
+        neckFwd = gatherFwd + stepSq * static_cast<int64_t>( std::ceil( maxPitch / stepLen ) );
+        gatherFwd = neckFwd;
+    }
+
     // leave room for the inner lanes of the first corner after the gather line
     gatherFwd += stepSq * static_cast<int64_t>( std::ceil( maxOffset / stepLen ) );
 
@@ -970,6 +1027,32 @@ bool MULTI_LINE_PLACER::fanInShapes( const SHAPE_LINE_CHAIN& aLeadPath, const VE
         pts.insert( pts.end(), offs.begin() + 2, offs.end() );
 
         aShapes[i] = pts;
+    }
+
+    if( startNeck )
+    {
+        for( int i = 0; i < LaneCount(); i++ )
+        {
+            int                    sw = startTrackWidth( m_lanes[i].startItem );
+            std::vector<VECTOR2I>& pts = aShapes[i];
+
+            if( sw <= 0 || sw == width )
+            {
+                continue;
+            }
+
+            // the neck goes on the straight run after the jog, before the gather corner
+            size_t   runFrom = ( i == m_leaderIdx ) ? 0 : 2;
+            VECTOR2I neck = pts[runFrom] + fwd * std::max<int64_t>( 0, ceilDiv( neckFwd - forwardOf( pts[runFrom] ), stepSq ) );
+
+            if( runFrom + 1 < pts.size() && forwardOf( neck ) > forwardOf( pts[runFrom] )
+                && forwardOf( neck ) < forwardOf( pts[runFrom + 1] ) )
+            {
+                pts.insert( pts.begin() + runFrom + 1, neck );
+                m_startNeckAt[i] = neck;
+                m_startNeckWidth[i] = sw;
+            }
+        }
     }
 
     return true;
@@ -1196,6 +1279,9 @@ bool MULTI_LINE_PLACER::buildShapes( const SHAPE_LINE_CHAIN& aLeadPath, const VE
         lane.trimSeg = nullptr;
     }
 
+    m_startNeckAt.assign( m_lanes.size(), VECTOR2I() );
+    m_startNeckWidth.assign( m_lanes.size(), 0 );
+
     bool ok = m_ranksFrozen ? continuedShapes( aLeadPath, aShapes )
                             : fanInShapes( aLeadPath, aTarget, aMode, aShapes );
 
@@ -1410,6 +1496,8 @@ bool MULTI_LINE_PLACER::prepareEndAdjust( const VECTOR2I& aTarget, const VECTOR2
 {
     m_endAdjust = false;
     m_endTails.assign( m_lanes.size(), {} );
+    m_endNeckAt.assign( m_lanes.size(), VECTOR2I() );
+    m_endNeckWidth.assign( m_lanes.size(), 0 );
 
     // work backwards from the destination, like the fan-in at the start: forward points away
     // from the destination, towards the bundle
@@ -1469,6 +1557,46 @@ bool MULTI_LINE_PLACER::prepareEndAdjust( const VECTOR2I& aTarget, const VECTOR2
         m_endTails[i] = { jogEnd, jogStart, targets[i] };
     }
 
+    // lanes joining tracks of another width change to that width a pitch before the jogs, so the
+    // jogs are already at the destination width and spacing
+    const int width = m_sizes.TrackWidth();
+    bool      endNeck = false;
+
+    for( int i = 0; i < LaneCount(); i++ )
+    {
+        int dw = trackWidthAt( m_world, targets[i], m_currentLayer, m_lanes[i].net );
+
+        if( dw > 0 && dw != width )
+        {
+            m_endNeckWidth[i] = dw;
+            endNeck = true;
+        }
+    }
+
+    if( endNeck )
+    {
+        int64_t neckFwd = gatherFwd + stepSq * static_cast<int64_t>( std::ceil( maxPitch / stepLen ) );
+
+        for( int i = 0; i < LaneCount(); i++ )
+        {
+            if( m_endNeckWidth[i] == 0 )
+            {
+                continue;
+            }
+
+            const VECTOR2I& jogEnd = m_endTails[i].front();
+
+            m_endNeckAt[i] = jogEnd + fwd * std::max<int64_t>( 0, ceilDiv( neckFwd - forwardOf( jogEnd ), stepSq ) );
+
+            if( i != m_leaderIdx && m_endNeckAt[i] != jogEnd )
+            {
+                m_endTails[i].insert( m_endTails[i].begin(), m_endNeckAt[i] );
+            }
+        }
+
+        gatherFwd = neckFwd;
+    }
+
     // room for the inner lanes of the last corner before the zone
     gatherFwd += stepSq * static_cast<int64_t>( std::ceil( maxOffset / stepLen ) );
 
@@ -1514,21 +1642,26 @@ bool MULTI_LINE_PLACER::lanesCollide()
     NODE* check = m_lastNode->Branch();
     bool  collides = false;
 
-    for( const LANE& lane : m_lanes )
+    for( LANE& lane : m_lanes )
     {
-        if( lane.line.SegmentCount() > 0 )
+        for( LINE* piece : lane.Pieces() )
         {
-            LINE copy( lane.line );
+            LINE copy( *piece );
             check->Add( copy, true );
         }
     }
 
     for( LANE& lane : m_lanes )
     {
-        NODE::OBSTACLES obstacles;
-
-        if( lane.line.SegmentCount() > 0 && check->QueryColliding( &lane.line, obstacles ) > 0 )
+        for( LINE* piece : lane.Pieces() )
         {
+            NODE::OBSTACLES obstacles;
+
+            if( check->QueryColliding( piece, obstacles ) == 0 )
+            {
+                continue;
+            }
+
             const ITEM* obs = obstacles.begin()->m_item;
 
             wxLogTrace( traceMultiTrack, wxT( "collide: lane net %d hits %s of net %d at (%d, %d)" ),
@@ -1536,7 +1669,6 @@ bool MULTI_LINE_PLACER::lanesCollide()
                         obs->KindStr(), Router()->GetInterface()->GetNetCode( obs->Net() ),
                         obs->Anchor( 0 ).x, obs->Anchor( 0 ).y );
             collides = true;
-            break;
         }
     }
 
@@ -1544,7 +1676,10 @@ bool MULTI_LINE_PLACER::lanesCollide()
 
     for( LANE& lane : m_lanes )
     {
-        lane.line.ClearLinks();
+        for( LINE* piece : lane.Pieces() )
+        {
+            piece->ClearLinks();
+        }
     }
 
     return collides;
@@ -1636,14 +1771,23 @@ bool MULTI_LINE_PLACER::routeLanes( const VECTOR2I& aP, ITEM* aEndItem )
 
     for( LANE& lane : m_lanes )
     {
-        lane.line = LINE();
-        lane.line.SetNet( lane.net );
-        lane.line.SetLayer( m_currentLayer );
-        lane.line.SetWidth( m_sizes.TrackWidth() );
+        lane.ClearLines();
+
+        for( LINE* l : { &lane.startNeck, &lane.line, &lane.endNeck } )
+        {
+            l->SetNet( lane.net );
+            l->SetLayer( m_currentLayer );
+            l->SetWidth( m_sizes.TrackWidth() );
+        }
+
         lane.trimSeg = nullptr;
     }
 
     m_endAdjust = false;
+    m_endNeckAt.assign( m_lanes.size(), VECTOR2I() );
+    m_endNeckWidth.assign( m_lanes.size(), 0 );
+    m_startNeckAt.assign( m_lanes.size(), VECTOR2I() );
+    m_startNeckWidth.assign( m_lanes.size(), 0 );
 
     // a bundle that does not move stays empty rather than a set of zero length tracks
     if( firstDir != VECTOR2I( 0, 0 ) )
@@ -1684,7 +1828,17 @@ bool MULTI_LINE_PLACER::routeLanes( const VECTOR2I& aP, ITEM* aEndItem )
 
         if( fitted )
         {
-            // nothing more to do
+            // each lane changes to its destination width at its last corner
+            for( int i = 0; i < LaneCount(); i++ )
+            {
+                int dw = trackWidthAt( m_world, endTargets[i], m_currentLayer, m_lanes[i].net );
+
+                if( dw > 0 && dw != m_sizes.TrackWidth() && shapes[i].size() >= 3 )
+                {
+                    m_endNeckAt[i] = shapes[i][shapes[i].size() - 2];
+                    m_endNeckWidth[i] = dw;
+                }
+            }
         }
         else if( ok && m_endAdjust )
         {
@@ -1699,6 +1853,15 @@ bool MULTI_LINE_PLACER::routeLanes( const VECTOR2I& aP, ITEM* aEndItem )
                 shapes[i].pop_back();
                 shapes[i].insert( shapes[i].end(), m_endTails[i].begin(), m_endTails[i].end() );
             }
+        }
+        else
+        {
+            m_endNeckWidth.assign( m_lanes.size(), 0 );
+        }
+
+        if( fitted || ( ok && m_endAdjust ) )
+        {
+            // nothing more to do
         }
         else if( aEndItem && aEndItem->Net() == lead.net )
         {
@@ -1723,23 +1886,97 @@ bool MULTI_LINE_PLACER::routeLanes( const VECTOR2I& aP, ITEM* aEndItem )
 
         for( int i = 0; i < LaneCount(); i++ )
         {
-            SHAPE_LINE_CHAIN chain;
+            LANE&                 lane = m_lanes[i];
+            std::vector<VECTOR2I> pts;
 
             for( const VECTOR2I& pt : shapes[i] )
             {
-                if( chain.PointCount() == 0 || chain.CLastPoint() != pt )
+                if( pts.empty() || pts.back() != pt )
                 {
-                    chain.Append( pt );
+                    pts.push_back( pt );
                 }
+            }
+
+            int n = static_cast<int>( pts.size() );
+            int startSplit = -1;
+            int endSplit = -1;
+
+            if( m_startNeckWidth[i] > 0 )
+            {
+                auto it = std::find( pts.begin(), pts.end(), m_startNeckAt[i] );
+
+                if( it != pts.end() )
+                {
+                    startSplit = static_cast<int>( it - pts.begin() );
+                }
+            }
+
+            if( m_endNeckWidth[i] > 0 && n >= 2 )
+            {
+                auto it = std::find( pts.rbegin(), pts.rend(), m_endNeckAt[i] );
+
+                if( it != pts.rend() )
+                {
+                    endSplit = n - 1 - static_cast<int>( it - pts.rbegin() );
+                }
+                else if( SEG( pts[n - 2], pts[n - 1] ).Contains( m_endNeckAt[i] ) )
+                {
+                    // the leader runs straight through the zone, the neck goes on that run
+                    pts.insert( pts.end() - 1, m_endNeckAt[i] );
+                    endSplit = n - 1;
+                    n++;
+                }
+            }
+
+            if( startSplit <= 0 || ( endSplit >= 0 && startSplit >= endSplit ) )
+            {
+                startSplit = -1;
+            }
+
+            if( endSplit >= n - 1 )
+            {
+                endSplit = -1;
             }
 
             // the offsets are rounded to whole nanometers, which can leave a corner a nanometer
             // off a straight run.  merge those so a run stays a single segment
-            chain.Simplify( 2 );
+            auto chainOf =
+                    [&]( int aFrom, int aTo ) -> SHAPE_LINE_CHAIN
+                    {
+                        SHAPE_LINE_CHAIN chain;
 
-            if( chain.SegmentCount() > 0 )
+                        for( int k = aFrom; k <= aTo; k++ )
+                        {
+                            chain.Append( pts[k] );
+                        }
+
+                        chain.Simplify( 2 );
+                        return chain;
+                    };
+
+            if( n < 2 )
             {
-                m_lanes[i].line.SetShape( chain );
+                continue;
+            }
+
+            if( startSplit > 0 )
+            {
+                lane.startNeck.SetShape( chainOf( 0, startSplit ) );
+                lane.startNeck.SetWidth( m_startNeckWidth[i] );
+            }
+
+            SHAPE_LINE_CHAIN mainChain = chainOf( std::max( startSplit, 0 ),
+                                                  endSplit >= 0 ? endSplit : n - 1 );
+
+            if( mainChain.SegmentCount() > 0 )
+            {
+                lane.line.SetShape( mainChain );
+            }
+
+            if( endSplit >= 0 )
+            {
+                lane.endNeck.SetShape( chainOf( endSplit, n - 1 ) );
+                lane.endNeck.SetWidth( m_endNeckWidth[i] );
             }
         }
     }
@@ -1772,9 +2009,18 @@ bool MULTI_LINE_PLACER::routeLanes( const VECTOR2I& aP, ITEM* aEndItem )
             LINE copy( l );
             scratch->Add( copy );
         }
+
+        for( LINE* neck : { &m_lanes[idx].startNeck, &m_lanes[idx].endNeck } )
+        {
+            if( neck->SegmentCount() > 0 )
+            {
+                LINE copy( *neck );
+                scratch->Add( copy );
+            }
+        }
     }
 
-    m_fitOk = lead.line.SegmentCount() > 0;
+    m_fitOk = lead.LastPiece() != nullptr;
 
     // a trimmed lane must continue from where its previous stage now ends
     for( const LANE& lane : m_lanes )
@@ -1787,10 +2033,13 @@ bool MULTI_LINE_PLACER::routeLanes( const VECTOR2I& aP, ITEM* aEndItem )
 
     for( LANE& lane : m_lanes )
     {
-        if( lane.line.SegmentCount() > 0 && scratch->CheckColliding( &lane.line ) )
+        for( LINE* piece : lane.Pieces() )
         {
-            PNS_DBG( Dbg(), AddItem, &lane.line, RED, 10000, wxT( "multi-lane-collision" ) );
-            m_fitOk = false;
+            if( scratch->CheckColliding( piece ) )
+            {
+                PNS_DBG( Dbg(), AddItem, piece, RED, 10000, wxT( "multi-lane-collision" ) );
+                m_fitOk = false;
+            }
         }
     }
 
@@ -1799,10 +2048,15 @@ bool MULTI_LINE_PLACER::routeLanes( const VECTOR2I& aP, ITEM* aEndItem )
     // the lanes were copied into the scratch node, drop the dangling links
     for( LANE& lane : m_lanes )
     {
-        lane.line.ClearLinks();
+        for( LINE* piece : lane.Pieces() )
+        {
+            piece->ClearLinks();
+        }
     }
 
-    m_currentEnd = lead.line.PointCount() ? lead.line.CLine().CLastPoint() : lead.start;
+    LINE* leadEnd = lead.LastPiece();
+
+    m_currentEnd = leadEnd ? leadEnd->CLine().CLastPoint() : lead.start;
 
     return m_fitOk;
 }
@@ -1851,15 +2105,16 @@ bool MULTI_LINE_PLACER::FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForc
     }
 
     LANE& lead = leader();
+    LINE* leadEnd = lead.LastPiece();
 
-    if( lead.line.SegmentCount() < 1 )
+    if( !leadEnd )
     {
         return false;
     }
 
     bool realEnd = aForceFinish;
 
-    if( aEndItem && aEndItem->Net() == lead.net && lead.line.CLine().CLastPoint() == aP )
+    if( aEndItem && aEndItem->Net() == lead.net && leadEnd->CLine().CLastPoint() == aP )
     {
         realEnd = true;
 
@@ -1883,24 +2138,22 @@ bool MULTI_LINE_PLACER::FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForc
         stage.startItems.push_back( lane.startItem );
     }
 
-    m_startDiagonal = DIRECTION_45( lead.line.CSegment( -1 ) ).IsDiagonal();
-    m_prevDir = lead.line.CSegment( -1 ).B - lead.line.CSegment( -1 ).A;
+    m_startDiagonal = DIRECTION_45( leadEnd->CSegment( -1 ) ).IsDiagonal();
+    m_prevDir = leadEnd->CSegment( -1 ).B - leadEnd->CSegment( -1 ).A;
 
     for( LANE& lane : m_lanes )
     {
-        if( lane.line.SegmentCount() == 0 )
+        for( LINE* piece : lane.Pieces() )
         {
-            continue;
-        }
+            LINE copy( *piece );
+            m_lastNode->Add( copy );
 
-        LINE copy( lane.line );
-        m_lastNode->Add( copy );
-
-        // merge with the collinear end of the previous stage, as the single track placer does,
-        // so that a run clicked halfway along stays one segment
-        if( copy.LinkCount() > 0 )
-        {
-            simplifyNewLine( m_lastNode, copy.GetLink( copy.LinkCount() - 1 ) );
+            // merge with the collinear end of the previous stage, as the single track placer
+            // does, so that a run clicked halfway along stays one segment
+            if( copy.LinkCount() > 0 )
+            {
+                simplifyNewLine( m_lastNode, copy.GetLink( copy.LinkCount() - 1 ) );
+            }
         }
     }
 
@@ -1918,13 +2171,13 @@ bool MULTI_LINE_PLACER::FixRoute( const VECTOR2I& aP, ITEM* aEndItem, bool aForc
 
     for( LANE& lane : m_lanes )
     {
-        if( lane.line.PointCount() > 0 )
+        if( LINE* last = lane.LastPiece() )
         {
-            lane.start = lane.line.CLine().CLastPoint();
+            lane.start = last->CLine().CLastPoint();
         }
 
         lane.startItem = nullptr;
-        lane.line = LINE();
+        lane.ClearLines();
     }
 
     m_currentStart = lead.start;
@@ -1970,7 +2223,7 @@ std::optional<VECTOR2I> MULTI_LINE_PLACER::UnfixRoute()
     {
         m_lanes[i].start = stage.starts[i];
         m_lanes[i].startItem = stage.startItems[i];
-        m_lanes[i].line = LINE();
+        m_lanes[i].ClearLines();
     }
 
     return leader().start;
@@ -1992,7 +2245,7 @@ bool MULTI_LINE_PLACER::CommitPlacement()
 
     for( LANE& lane : m_lanes )
     {
-        lane.line = LINE();
+        lane.ClearLines();
     }
 
     return true;
@@ -2016,7 +2269,7 @@ bool MULTI_LINE_PLACER::AbortPlacement()
 
     for( LANE& lane : m_lanes )
     {
-        lane.line = LINE();
+        lane.ClearLines();
     }
 
     return true;
@@ -2033,7 +2286,8 @@ bool MULTI_LINE_PLACER::HasPlacedAnything() const
     return std::any_of( m_lanes.begin(), m_lanes.end(),
                         []( const LANE& aLane )
                         {
-                            return aLane.line.SegmentCount() > 0;
+                            return aLane.line.SegmentCount() > 0 || aLane.startNeck.SegmentCount() > 0
+                                   || aLane.endNeck.SegmentCount() > 0;
                         } );
 }
 
@@ -2085,6 +2339,18 @@ const ITEM_SET MULTI_LINE_PLACER::Traces()
         if( i != m_leaderIdx )
         {
             traces.Add( &m_lanes[i].line );
+        }
+    }
+
+    // the necks after the main lines, so that the leader's main line stays first
+    for( LANE& lane : m_lanes )
+    {
+        for( LINE* neck : { &lane.startNeck, &lane.endNeck } )
+        {
+            if( neck->SegmentCount() > 0 )
+            {
+                traces.Add( neck );
+            }
         }
     }
 
@@ -2186,7 +2452,9 @@ void MULTI_LINE_PLACER::updateLeadingRatLines()
     {
         SHAPE_LINE_CHAIN ratLine;
 
-        if( lane.line.SegmentCount() > 0 && topo.LeadingRatLine( &lane.line, ratLine ) )
+        LINE* last = lane.LastPiece();
+
+        if( last && topo.LeadingRatLine( last, ratLine ) )
         {
             Router()->GetInterface()->DisplayRatline( ratLine, lane.net );
         }
